@@ -7,5 +7,5 @@
     <Nullable>enable</Nullable>
     <AssemblyName>WorkstationChecks</AssemblyName>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="../WorkStationC#.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../ModelStation.csproj" /></ItemGroup>
 </Project>

@@ -14,6 +14,11 @@ internal static class Checks
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Contains("--model_path"))
+        {
+            RunFakeOvmsAsync(args).GetAwaiter().GetResult();
+            return;
+        }
         _render = args.Contains("--render");
         ApplicationConfiguration.Initialize();
         using ApplicationContext context = new();
@@ -22,8 +27,32 @@ internal static class Checks
         {
             try
             {
-                await RunAsync();
-                if (args.Length == 2) await CheckChatModelAsync(args[0], args[1]);
+                if (args.SequenceEqual(new[] { "--pull-transfer-only" }))
+                {
+                    await CheckDownloadAddressesAsync();
+                    await CheckPullTransferAsync();
+                }
+                else if (args.SequenceEqual(new[] { "--phi-terminators-only" }))
+                {
+                    CheckPhiEndTokens();
+                }
+                else if (args.SequenceEqual(new[] { "--ovms-slots-only" }))
+                {
+                    await CheckOvmsSlotsAsync();
+                }
+                else if (args.SequenceEqual(new[] { "--file-tool-results-only" }))
+                {
+                    await ToolCallingChecks.RunFileToolResultChecksAsync();
+                }
+                else if (args.SequenceEqual(new[] { "--tool-calling-only" }))
+                {
+                    await ToolCallingChecks.RunAsync();
+                }
+                else
+                {
+                    await RunAsync();
+                    if (args.Length == 2) await CheckChatModelAsync(args[0], args[1]);
+                }
                 Console.WriteLine($"PASS: {_passed} checks");
             }
             catch (Exception ex)
@@ -43,6 +72,254 @@ internal static class Checks
         Console.WriteLine("PASS: " + description);
     }
 
+    private static async Task RunFakeOvmsAsync(string[] args)
+    {
+        string Value(string key) => args[Array.IndexOf(args, key) + 1];
+        string modelName = Value("--model_name");
+        if (modelName == "fail") throw new InvalidOperationException("Simulated OVMS startup failure");
+        int port = int.Parse(Value("--rest_port"));
+        string bindAddress = Value("--rest_bind_address");
+        using HttpListener listener = new();
+        listener.Prefixes.Add(new UriBuilder(Uri.UriSchemeHttp, bindAddress, port).Uri.ToString());
+        listener.Start();
+        while (true)
+        {
+            HttpListenerContext request = await listener.GetContextAsync();
+            string json = request.Request.Url!.AbsolutePath == "/v3/models"
+                ? JsonSerializer.Serialize(new { data = new[] { new { id = modelName } } })
+                : JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    [modelName] = new { model_version_status = new[] { new { state = "AVAILABLE" } } },
+                });
+            byte[] data = Encoding.UTF8.GetBytes(json);
+            request.Response.ContentType = "application/json";
+            await request.Response.OutputStream.WriteAsync(data);
+            request.Response.Close();
+        }
+    }
+
+    private static async Task CheckOvmsSlotsAsync()
+    {
+        string root = Path.Combine(AppFiles.GetProjectDirectory(), "session-state", "ovms-slots-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string configPath = AppFiles.GetWorkbenchConfigPath();
+        string? config = File.Exists(configPath) ? File.ReadAllText(configPath) : null;
+        using Form1 form = new();
+        _ = form.Handle;
+        T Control<T>(string name) where T : Control => form.Controls.Find(name, true).OfType<T>().Single();
+        var workstation = (WorkstationTab)typeof(Form1).GetField("_workstation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        Task Running() => (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        async Task ClickAsync(string name)
+        {
+            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(Control<Button>(name), [EventArgs.Empty]);
+            await Running();
+        }
+        string MakeModel(string name)
+        {
+            string folder = Path.Combine(root, name);
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "model.gguf"), "fixture");
+            return folder;
+        }
+        static bool IsPortListening(IPAddress address, int port)
+        {
+            using Socket probe = new(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            try { probe.Connect(new IPEndPoint(address, port)); return true; }
+            catch (SocketException) { return false; }
+        }
+        try
+        {
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(90));
+            Control<TextBox>("txtOvmsExecutable").Text = Environment.ProcessPath!;
+            var target = Control<ComboBox>("cboWorkstationTarget");
+            target.Items.Add("CPU");
+            target.SelectedIndex = 0;
+            var kvCacheSize = Control<ComboBox>("cboKvCacheSize");
+            Check(kvCacheSize.Items.Cast<object>().Select(item => item.ToString()).SequenceEqual(
+                new[] { "32k", "64k", "128k", "256k - Native Max" }) && kvCacheSize.Text == "256k - Native Max",
+                "The Workstation KV selector offers the requested sizes and defaults to Native Max");
+            var kvCachePrecision = Control<ComboBox>("cboKvCachePrecision");
+            Check(kvCachePrecision.Items.Cast<object>().Select(item => item.ToString()).SequenceEqual(
+                new[] { "Auto", "f16", "u8", "u4" }) && kvCachePrecision.Text == "Auto",
+                "The Workstation KV precision selector offers Auto, f16, u8, and u4 and defaults to Auto");
+            Check(ModelMemory.CacheGigabytesForContext(64UL << 30, 8UL << 30, 32_768, 32 * 1024) == 1 &&
+                ModelMemory.CacheGigabytesForContext(64UL << 30, 8UL << 30, 32_768, 64 * 1024) == 2 &&
+                ModelMemory.CacheGigabytesForContext(8UL << 30, 2UL << 30, 32_768, 256 * 1024) == 4,
+                "KV presets size the cache for the selected context and cap it to available GPU memory");
+            Check(ModelMemory.CacheGigabytesForContext(32UL << 30, 18UL << 30, 10_240, 256 * 1024,
+                    ModelMemory.NativeMaxCacheGigabytes) == 5 &&
+                ModelMemory.CacheGigabytesForContext(8UL << 30, 2UL << 30, 10_240, 256 * 1024,
+                    ModelMemory.NativeMaxCacheGigabytes) == 4,
+                "Native Max targets a 5 GB cache when memory allows and respects the available-memory cap");
+            string contextModel = Path.Combine(root, "native-context");
+            Directory.CreateDirectory(contextModel);
+            File.WriteAllText(Path.Combine(contextModel, "config.json"), JsonSerializer.Serialize(new
+            {
+                text_config = new
+                {
+                    max_position_embeddings = 131072,
+                    num_hidden_layers = 2,
+                    num_attention_heads = 4,
+                    num_key_value_heads = 2,
+                    head_dim = 8,
+                },
+            }));
+            Check(ModelMemory.NativeContextTokens(contextModel) == 131072,
+                "Native Max uses the context length from a nested model config");
+            Check(ModelMemory.BytesPerToken(contextModel, 16) == 128 &&
+                ModelMemory.BytesPerToken(contextModel, 8) == 64 &&
+                ModelMemory.BytesPerToken(contextModel, 4) == 32,
+                "KV-cache memory estimates match the selected f16, u8, or u4 precision");
+            string graphModel = Path.Combine(root, "memory-graph");
+            Directory.CreateDirectory(graphModel);
+            string graphPath = Path.Combine(graphModel, "graph.pbtxt");
+            File.WriteAllText(graphPath, "cache_size: 0\nplugin_config: '{\"DEVICE_TYPE\":\"GPU\"}'\n");
+            string? graphChange = OvmsGraph.SetMemory(graphModel, 4, "u4");
+            string graphText = File.ReadAllText(graphPath);
+            Check(graphChange is not null && graphText.Contains("cache_size: 4") && graphText.Contains("\"KV_CACHE_PRECISION\":\"u4\""),
+                "OVMS graph settings apply the selected cache size and precision");
+            graphChange = OvmsGraph.SetMemory(graphModel, 4, "f16");
+            graphText = File.ReadAllText(graphPath);
+            Check(graphChange is not null && graphText.Contains("\"KV_CACHE_PRECISION\":\"f16\""),
+                "OVMS graph settings use the supported f16 precision name");
+            graphChange = OvmsGraph.SetMemory(graphModel, 4, null);
+            graphText = File.ReadAllText(graphPath);
+            Check(graphChange is not null && !graphText.Contains("KV_CACHE_PRECISION"),
+                "Auto removes an existing graph precision override");
+            string autoGraphText = graphText;
+            graphChange = OvmsGraph.SetMemory(graphModel, 4, null);
+            Check(graphChange == string.Empty && File.ReadAllText(graphPath) == autoGraphText,
+                "Auto leaves graphs unchanged when no precision override exists");
+            Check(WorkstationTab.Ports.All(port => Control<TextBox>($"address{port}").Text == $"http://localhost:{port}"),
+                "Each model row shows its default full server URL");
+            var modelGrid = Control<TableLayoutPanel>("modelPortLayout");
+            var modelRoot = Control<TableLayoutPanel>("modelRootLayout");
+            Check(modelGrid.ColumnCount == 7 && modelGrid.RowCount == WorkstationTab.Ports.Length &&
+                modelRoot.GetColumnSpan(modelGrid) == modelRoot.ColumnCount &&
+                WorkstationTab.Ports.Select((port, row) =>
+                    modelGrid.GetControlFromPosition(0, row) == Control<TextBox>($"model{port}") &&
+                    modelGrid.GetControlFromPosition(1, row) == Control<TextBox>($"address{port}") &&
+                    modelGrid.GetControlFromPosition(2, row) == Control<Label>($"status{port}") &&
+                    modelGrid.GetControlFromPosition(3, row) == Control<Button>($"select{port}") &&
+                    modelGrid.GetControlFromPosition(4, row) == Control<Label>($"size{port}") &&
+                    modelGrid.GetControlFromPosition(5, row) == Control<Button>($"load{port}") &&
+                    modelGrid.GetControlFromPosition(6, row) == Control<Button>($"unload{port}") &&
+                    form.Controls.Find($"port{port}", true).Length == 0).All(matches => matches),
+                "The full-width designer grid contains the expected controls in each model row");
+            int[] order = [2, 0, 3, 1];
+            foreach (int i in order)
+            {
+                int port = WorkstationTab.Ports[i];
+                Check(Control<Button>($"select{port}").Text == "Select" && Control<Button>($"unload{port}").Text == "Unload",
+                    $"Port {port} has its own controls");
+                TextBox model = Control<TextBox>($"model{port}");
+                model.Text = MakeModel("model" + i);
+                typeof(WorkstationTab).GetMethod("SaveModelSelection", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(workstation, [i]);
+                Check(Control<Label>($"size{port}").Text == "7 B", $"Port {port} shows the selected model's approximate weight size");
+                await ClickAsync($"load{port}");
+                Check(workstation.Address.Port == port && workstation.SelectedSlot == i &&
+                    Control<Label>($"status{port}").Text == "Running", $"Load button starts the selected model on port {port}");
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int port = WorkstationTab.Ports[i];
+                string? state = await OvmsServer.GetModelStateAsync(new Uri($"http://127.0.0.1:{port}/"), "model" + i, timeout.Token);
+                Check(state == "AVAILABLE" && Control<TextBox>($"model{port}").Text == Path.Combine(root, "model" + i),
+                    $"Port {port} retains its running and selected model");
+            }
+            string[] chatModels = Control<ComboBox>("cboChatModel").Items.Cast<object>().Select(item => item.ToString()!).ToArray();
+            Check(chatModels.Length == 4 && Enumerable.Range(0, 4).All(i => chatModels.Contains("model" + i)),
+                $"Chat lists every model running in the workstation rows (found: {string.Join(", ", chatModels)})");
+            Control<RichTextBox>("txtChatTranscript").Text = "old conversation";
+            workstation.SelectSlot(2);
+            await ClickAsync("btnConnectServer");
+            Check(workstation.Address.Port == 8040 && Control<ComboBox>("cboChatModel").Text == "model2" &&
+                Control<RichTextBox>("txtChatTranscript").Text.Length == 0, "Connecting the selected row switches Chat and clears its old conversation");
+            await ClickAsync("unload8020");
+            Check(Control<Label>("status8020").Text == "Stopped" && Control<Label>("status8000").Text == "Running" &&
+                workstation.Address.Port == 8040 && Control<ComboBox>("cboChatModel").Text == "model2",
+                "Unloading another row leaves the selected server and other models running");
+            Control<TextBox>("model8020").Text = Path.Combine(root, "model0");
+            await ClickAsync("load8020");
+            string[] remainingChatModels = Control<ComboBox>("cboChatModel").Items.Cast<object>().Select(item => item.ToString()!).ToArray();
+            Check(Control<Label>("status8020").Text == "Stopped" && Control<Label>("status8000").Text == "Running" &&
+                Control<RichTextBox>("txtOutput").Text.Contains("This model is already running") && remainingChatModels.Length == 3 &&
+                !remainingChatModels.Contains("model1"),
+                "Duplicate load is rejected while Chat keeps the other running models available");
+            Control<TextBox>("model8020").Text = MakeModel("fail");
+            await ClickAsync("load8020");
+            Check(Control<Label>("status8020").Text == "Stopped" && Control<Label>("status8000").Text == "Running" &&
+                Control<RichTextBox>("txtOutput").Text.Contains("OVMS stopped"), "Failed load is reported without stopping other models");
+            Control<TextBox>("model8020").Text = MakeModel("replacement");
+            await ClickAsync("load8020");
+            Check(workstation.Address.Port == 8020 && Control<Label>("status8020").Text == "Running", "A row can be loaded again after unload");
+            Control<TextBox>("model8020").Text = Path.Combine(root, "model0");
+            await ClickAsync("load8020");
+            Check(Control<Label>("status8020").Text == "Running" && Control<RichTextBox>("txtOutput").Text.Contains("already has a running model"),
+                "Loading an occupied row never replaces its running model");
+            Control<RichTextBox>("txtChatTranscript").Text = "conversation";
+            await ClickAsync("unload8020");
+            Check(Control<Label>("status8020").Text == "Stopped" && Control<Label>("status8040").Text == "Running" &&
+                Control<ComboBox>("cboChatModel").Items.Count == 3 && Control<RichTextBox>("txtChatTranscript").Text.Length == 0,
+                "Unloading the selected row clears its chat but retains other running models");
+            Control<TextBox>("model8020").Text = Path.Combine(root, "replacement");
+            await ClickAsync("load8020");
+            Control<TextBox>("address8000").Text = "http://example.com";
+            await ClickAsync("unload8000");
+            Check(Control<Label>("status8000").Text == "Stopped" && Control<Label>("status8040").Text == "Running",
+                "Unload stops this app's model even if the row URL has changed");
+            workstation.SelectSlot(0);
+            await ClickAsync("load8000");
+            Check(Control<Label>("status8000").Text == "Stopped" && Control<RichTextBox>("txtOutput").Text.Contains("IP address assigned to this workstation"),
+                "Loading on a remote host is rejected with a local-bind explanation");
+            workstation.SelectSlot(1);
+            Control<TextBox>("address8020").Text = "http://localhost:8123";
+            Check(workstation.Address.Host == "localhost" && workstation.Address.Port == 8123, "A row accepts a custom local port");
+            Control<TextBox>("address8020").Text = "http://localhost:80";
+            Check(workstation.Address.Port == 80, "A row accepts an explicit default HTTP port");
+            Control<TextBox>("address8020").Text = "http://192.168.0.22:8020";
+            Check(workstation.Address.Host == "192.168.0.22" && workstation.Address.Port == 8020,
+                "A row accepts a complete remote IP and port URL");
+            Control<TextBox>("address8020").Text = "http://example.com";
+            Check(workstation.Address.Host == "example.com" && workstation.Address.Port == 8020, "A hostname without a port retains its row's default port");
+            Control<TextBox>("address8060").Text = "192.168.1.25";
+            workstation.SelectSlot(3);
+            Check(workstation.Address.Host == "192.168.1.25" && workstation.Address.Port == 8060 &&
+                Control<TextBox>("address8020").Text == "http://example.com",
+                "Rows accept independent hostnames and IP addresses");
+            await ClickAsync("unload8020");
+            workstation.SelectSlot(1);
+            Control<TextBox>("address8020").Text = "http://127.0.0.2:8123";
+            Control<TextBox>("model8020").Text = MakeModel("custom-bind-address");
+            await ClickAsync("load8020");
+            Check(Control<Label>("status8020").Text == "Running",
+                "Load starts OVMS on the selected local IP: " + Control<RichTextBox>("txtOutput").Text);
+            string? customState = await OvmsServer.GetModelStateAsync(new Uri("http://127.0.0.2:8123/"), "custom-bind-address", timeout.Token);
+            Check(customState == "AVAILABLE", "The model API answers on the selected local IP and custom port: " + Control<RichTextBox>("txtOutput").Text);
+            workstation.SelectSlot(1);
+            await workstation.DisposeAsync();
+            for (int i = 0; i < 4; i++)
+                Check(!IsPortListening(IPAddress.Loopback, WorkstationTab.Ports[i]),
+                    $"Disposal stops port {WorkstationTab.Ports[i]}");
+            Check(!IsPortListening(IPAddress.Parse("127.0.0.2"), 8123), "Disposal stops OVMS bound to the selected local IP");
+            Control<TextBox>("address8000").Text = "http://localhost";
+            using (TcpListener conflict = new(IPAddress.Loopback, 9000))
+            {
+                conflict.Start();
+                await ClickAsync("load8000");
+                Check(Control<Label>("status8000").Text == "Stopped" && Control<RichTextBox>("txtOutput").Text.Contains("gRPC port 9000"),
+                    "An occupied gRPC port is reported instead of loading on a different row");
+            }
+        }
+        finally
+        {
+            await workstation.DisposeAsync();
+            if (config is not null) File.WriteAllText(configPath, config);
+            else if (File.Exists(configPath)) File.Delete(configPath);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private static async Task RunAsync()
     {
         string modelRoot = AppFiles.GetModelRoot();
@@ -51,13 +328,48 @@ internal static class Checks
         try
         {
             Check(!AppFiles.IsPathUnder(modelRoot + "-other/file.bin", modelRoot), "Sibling paths are outside the model root");
+            Check(File.Exists(Path.Combine(AppFiles.GetProjectDirectory(), "ModelStation.csproj")), "Renamed project directory is discovered");
+            Check(typeof(Form1).Assembly.GetName().Name == "ModelStation", "Application assembly is named ModelStation");
+            using (Form1 form = new()) Check(form.Text == "ModelStation", "Application window is named ModelStation");
+            await OvmsInstallerChecks.RunAsync(testRoot, Check);
+            CheckPhiEndTokens();
+            var bundledPaths = OvmsPull.ResolveOvmsPaths("", "", testRoot);
+            Check(bundledPaths.Executable == Path.Combine(testRoot, "ovms", "ovms.exe")
+                && bundledPaths.PythonFolder == Path.Combine(testRoot, "ovms", "python"),
+                "Blank OVMS settings resolve to the managed distribution");
+            string customExecutable = Path.Combine(testRoot, "updated", "ovms.exe");
+            var updatedPaths = OvmsPull.ResolveOvmsPaths(customExecutable, "", testRoot);
+            Check(updatedPaths.Executable == customExecutable && updatedPaths.PythonFolder == Path.Combine(testRoot, "updated", "python"),
+                "A custom OVMS executable uses its own Python folder by default");
+            string customPython = Path.Combine(testRoot, "custom-python");
+            Check(OvmsPull.ResolveOvmsPaths(customExecutable, customPython, testRoot).PythonFolder == customPython,
+                "An explicit OVMS Python override is preserved");
             var settings = OvmsPull.LoadSettings();
-            Check(settings.SourceModels.Count == 4 && settings.Commands.Count == 4, "All four OVMS model presets survive");
+            Check(settings.SourceModels.Contains("Qwen/Qwen3-VL-8B-Instruct")
+                && settings.Commands.Any(command => command.SourceModel == "Qwen/Qwen3-VL-8B-Instruct"),
+                "Qwen3-VL-8B-Instruct is available as an OVMS preset");
+            var qwen3VlPreset = settings.Commands.Single(command => command.SourceModel == "Qwen/Qwen3-VL-8B-Instruct");
+            Check(qwen3VlPreset.SourceFormat == "HF export" && qwen3VlPreset.Task == "text_generation"
+                && qwen3VlPreset.PipelineType == "VLM" && qwen3VlPreset.WeightFormat == "int8",
+                "Qwen3-VL-8B-Instruct uses the VLM int8 export settings");
+            var qwen3VlArguments = OvmsPull.BuildOvmsPullArguments(qwen3VlPreset.Task, qwen3VlPreset.PipelineType,
+                qwen3VlPreset.SourceModel, qwen3VlPreset.GgufFilename, testRoot, qwen3VlPreset.WeightFormat,
+                qwen3VlPreset.LogPath, qwen3VlPreset.OverwriteModels, true, false);
+            Check(qwen3VlArguments.Contains("--pipeline_type") && qwen3VlArguments.Contains("VLM")
+                && qwen3VlArguments.Contains("--weight-format") && qwen3VlArguments.Contains("int8")
+                && !qwen3VlArguments.Contains("--gguf_filename"),
+                "Qwen3-VL-8B-Instruct generates an HF VLM int8 export command");
+            var localSettings = new OvmsPull.OvmsPullDefaults();
+            OvmsPull.MergeMissingPresets(localSettings, settings);
+            Check(localSettings.SourceModels.Contains("Qwen/Qwen3-VL-8B-Instruct")
+                && localSettings.Commands.Any(command => command.SourceModel == "Qwen/Qwen3-VL-8B-Instruct"),
+                "New OVMS presets are included when loading local settings");
             Check(settings.Versions.Count == 7 && settings.PipelineType == "VLM", "OVMS version expectations and selected pipeline survive");
             var gguf = OvmsPull.BuildOvmsPullArguments("text_generation", "LM", "owner/model", "model.gguf", testRoot, "int4", "", false, false, true);
             Check(gguf.Contains("--gguf_filename") && !gguf.Contains("--weight-format"), "GGUF pull uses direct-download arguments");
             var export = OvmsPull.BuildOvmsPullArguments("text_generation", "LM", "owner/model", "", testRoot, "int4", "", false, false, false);
             Check(export.Contains("--pipeline_type") && export.Contains("--weight-format") && !export.Contains("--gguf_filename"), "Model export uses pipeline and weight arguments");
+            await CheckOvmsStackAsync(testRoot);
 
             string diffusion = Path.Combine(testRoot, "diffusion");
             Directory.CreateDirectory(diffusion);
@@ -72,8 +384,10 @@ internal static class Checks
 
             await CheckDownloadsAsync(testRoot);
             await CheckDownloadAddressesAsync();
+            await CheckPullTransferAsync();
             await CheckServerAsync();
             await CheckLiveStreamingAsync();
+            await CheckChatUsageAsync();
             await ToolCallingChecks.RunAsync();
             await CheckImagesAsync();
             await CheckNativeModelReadAsync(testRoot);
@@ -86,6 +400,103 @@ internal static class Checks
             if (AppFiles.IsPathUnder(fullPath, modelRoot) && Path.GetFileName(fullPath).StartsWith(".workstation-checks-"))
                 Directory.Delete(fullPath, recursive: true);
         }
+    }
+
+    private static void CheckPhiEndTokens()
+    {
+        string root = Path.Combine(AppFiles.GetProjectDirectory(), "session-state", "phi-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string model = Path.Combine(root, "config.json");
+            string template = Path.Combine(root, "chat_template.jinja");
+            string tokenizer = Path.Combine(root, "tokenizer_config.json");
+            string generation = Path.Combine(root, "generation_config.json");
+            File.WriteAllText(model, "{\"model_type\":\"phi3_v\"}");
+            File.WriteAllText(template, "{{ message }}<|end|>");
+            File.WriteAllText(tokenizer, "{\"added_tokens_decoder\":{\"32000\":{\"content\":\"<|endoftext|>\"},\"32007\":{\"content\":\"<|end|>\"}}}");
+            File.WriteAllText(generation, "{\"eos_token_id\":2,\"temperature\":0.7}");
+            Check(PhiEndTokens.Update(root), "Phi chat terminators are added to generation config");
+            using (var json = JsonDocument.Parse(File.ReadAllText(generation)))
+            {
+                Check(json.RootElement.GetProperty("eos_token_id").EnumerateArray().Select(id => id.GetInt64())
+                    .SequenceEqual(new long[] { 2, 32007, 32000 }) && json.RootElement.GetProperty("temperature").GetDouble() == 0.7,
+                    "Phi end IDs retain the original EOS and generation settings");
+            }
+            OpenVinoRuntime.Configure();
+            using (var config = new OpenVinoSharp.GenAI.GenerationConfig(generation))
+            {
+                config.SetMaxNewTokens(64);
+                config.Validate();
+            }
+            Check(!PhiEndTokens.Update(root), "Phi termination update is idempotent");
+            File.WriteAllText(generation, "{\"eos_token_id\":[2,32000,99]}");
+            Check(PhiEndTokens.Update(root), "Phi adds a missing end marker to an EOS array");
+            using (var json = JsonDocument.Parse(File.ReadAllText(generation)))
+                Check(json.RootElement.GetProperty("eos_token_id").EnumerateArray().Select(id => id.GetInt64())
+                    .SequenceEqual(new long[] { 2, 32000, 99, 32007 }), "Existing EOS arrays keep their order and IDs");
+            File.WriteAllText(template, "{{ message }}");
+            string unchanged = File.ReadAllText(generation);
+            Check(!PhiEndTokens.Update(root) && File.ReadAllText(generation) == unchanged,
+                "Phi exports without the matching chat template are unchanged");
+            File.WriteAllText(template, "{{ message }}<|end|>");
+            File.WriteAllText(model, "{\"model_type\":\"qwen2\"}");
+            File.WriteAllText(generation, "{\"eos_token_id\":2}");
+            Check(!PhiEndTokens.Update(root) && File.ReadAllText(generation) == "{\"eos_token_id\":2}",
+                "Other model families are unchanged");
+            File.WriteAllText(model, "{\"model_type\":\"phi3_v\"}");
+            File.WriteAllText(tokenizer, "{\"added_tokens_decoder\":{}}");
+            bool rejected = false;
+            try { PhiEndTokens.Update(root); }
+            catch (InvalidDataException) { rejected = true; }
+            Check(rejected, "Incomplete Phi tokenizer metadata is reported");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task CheckOvmsStackAsync(string root)
+    {
+        string runtime = Path.Combine(root, "ovms-python");
+        string scripts = Path.Combine(root, "user-python", "Scripts");
+        Directory.CreateDirectory(runtime);
+        Directory.CreateDirectory(scripts);
+        string ovms = Path.Combine(root, "ovms.exe");
+        string cli = Path.Combine(scripts, "optimum-cli.exe");
+        File.WriteAllText(ovms, "fixture");
+        File.WriteAllText(cli, "fixture");
+        File.WriteAllText(Path.Combine(runtime, "python312.dll"), "fixture");
+        File.WriteAllText(Path.Combine(runtime, "python.exe"), "fixture");
+
+        OvmsPull.OvmsPullPlan Plan(bool gguf) => new()
+        {
+            OvmsExecutable = ovms, PythonRuntimePath = runtime, ExportToolsPath = scripts,
+            ModelRepositoryPath = root, SourceModel = "owner/model", ExpectedModelFolder = root,
+            IsGgufPull = gguf, Arguments = [],
+        };
+        List<(string Executable, string Arguments)> calls = [];
+        Task<OvmsPull.OvmsCommandResult> Run(string executable, string arguments, string directory, IEnumerable<string> path, int timeout)
+        {
+            calls.Add((executable, arguments));
+            return Task.FromResult(new OvmsPull.OvmsCommandResult { ExitCode = 0 });
+        }
+
+        var result = await OvmsPull.CheckOvmsPullVersionStackAsync(Plan(false), Run);
+        Check(result.CanRunPull && calls.SequenceEqual(new[] { (ovms, "--version"), (cli, "export openvino --help") }),
+            "Stack check probes the configured Optimum launcher instead of the bundled Python");
+        calls.Clear();
+        var gguf = await OvmsPull.CheckOvmsPullVersionStackAsync(Plan(true), Run);
+        Check(gguf.CanRunPull && calls.SequenceEqual(new[] { (ovms, "--version") }), "GGUF stack check skips Optimum");
+        File.Delete(Path.Combine(runtime, "python312.dll"));
+        File.WriteAllText(Path.Combine(runtime, "python313.dll"), "fixture");
+        var newerPython = await OvmsPull.CheckOvmsPullVersionStackAsync(Plan(true), Run);
+        Check(newerPython.CanRunPull, "Stack check accepts a newer OVMS Python runtime");
+
+        Task<OvmsPull.OvmsCommandResult> FailExport(string executable, string arguments, string directory, IEnumerable<string> path, int timeout) =>
+            Task.FromResult(arguments == "--version" ? new OvmsPull.OvmsCommandResult { ExitCode = 0 }
+                : new OvmsPull.OvmsCommandResult { ExitCode = 1, StandardError = "ImportError: incompatible export packages" });
+        var failed = await OvmsPull.CheckOvmsPullVersionStackAsync(Plan(false), FailExport);
+        Check(!failed.CanRunPull && failed.Lines.Any(line => line.Contains("ImportError: incompatible export packages")),
+            "A broken Optimum launcher blocks the pull and shows its error");
     }
 
     private static async Task CheckDownloadsAsync(string root)
@@ -269,6 +680,31 @@ internal static class Checks
             Check(usage.RootElement.GetProperty("choices").GetArrayLength() == 0 && usage.RootElement.GetProperty("usage").GetProperty("total_tokens").GetInt32() == 16,
                 "Requested stream usage is sent in an empty-choices final chunk");
         }
+        OvmsChat chatClient = new();
+        List<double?> speeds = [];
+        StringBuilder chatText = new();
+        string reply = await chatClient.SendAsync(ChatEndpoint.OpenVino(new Uri(server.BaseUrl)), "fixture", "hello", [], null,
+            text => chatText.Append(text), _ => { }, (_, _) => { }, speeds.Add, CancellationToken.None);
+        Check(reply == "Hello 世界🙂\n" && chatText.ToString() == reply && speeds.Count == 2
+            && speeds[0] is null && speeds[1] > 0,
+            "Chat requests stream usage and reports completion-token throughput without changing the reply");
+
+        release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        speeds.Clear();
+        using (CancellationTokenSource stopChat = new())
+        {
+            try
+            {
+                await chatClient.SendAsync(ChatEndpoint.OpenVino(new Uri(server.BaseUrl)), "fixture", "cancel", [], null,
+                    _ => stopChat.Cancel(), _ => { }, (_, _) => { }, speeds.Add, stopChat.Token);
+                throw new Exception("Chat cancellation did not stop the request");
+            }
+            catch (OperationCanceledException) { }
+        }
+        Check(speeds.Count == 1 && speeds[0] is null, "Cancelled chat requests do not retain a previous speed");
+        await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         var rejected = await client.PostAsJsonAsync("/v3/completions", new { prompt = "reject", stream = true });
         Check(rejected.StatusCode == HttpStatusCode.NotFound && rejected.Content.Headers.ContentType?.MediaType == "application/json",
             "Streaming validation errors keep their HTTP status before SSE starts");
@@ -290,6 +726,46 @@ internal static class Checks
         await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Check(true, "Disconnecting the streaming client cancels generation");
         await server.StopAsync();
+    }
+
+    private static async Task CheckChatUsageAsync()
+    {
+        using TcpListener probe = new(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using HttpListener listener = new();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        async Task ServeAsync(string events)
+        {
+            var context = await listener.GetContextAsync();
+            using var request = new StreamReader(context.Request.InputStream);
+            using var body = JsonDocument.Parse(await request.ReadToEndAsync());
+            Check(body.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean(),
+                "Chat explicitly requests streaming token usage");
+            context.Response.ContentType = "text/event-stream";
+            using var writer = new StreamWriter(context.Response.OutputStream);
+            await writer.WriteAsync(events);
+        }
+
+        var chat = new OvmsChat();
+        List<double?> speeds = [];
+        foreach (string events in new[]
+        {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":4}}\n\n",
+        })
+        {
+            speeds.Clear();
+            Task serve = ServeAsync(events);
+            await chat.SendAsync(ChatEndpoint.OpenVino(new Uri($"http://127.0.0.1:{port}/")), "fixture", "hello", [], null,
+                _ => { }, _ => { }, (_, _) => { }, speeds.Add, CancellationToken.None);
+            await serve;
+            Check(speeds.Count == 2 && speeds.All(speed => speed is null),
+                "Missing usage or an incomplete stream leaves chat throughput unavailable");
+        }
     }
 
     private static string TestImageUrl()
@@ -418,17 +894,26 @@ internal static class Checks
             _ = form.Handle;
             await form.InitializeAsync(CancellationToken.None);
             T Control<T>(string name) where T : Control => form.Controls.Find(name, true).OfType<T>().Single();
-            Check(Control<ComboBox>("cboOvmsSourceModel").Items.Count == 4, "WinForms initializes all four OVMS presets");
             var tabs = Control<TabControl>("tabMain");
             Check(tabs.TabPages.Cast<TabPage>().Select(tab => tab.Name).SequenceEqual(
-                new[] { "tabWorkstation", "tabDownloads", "tabOvmsPull" }), "Only the three supported tabs are present");
+                new[] { "tabWorkstation", "tabDownloads", "tabOvmsPull", "tabSetting", "tabChat" }), "Chat is the rightmost tab after the workstation, downloads, OVMS Pull, and Setting tabs");
+            Check(Control<TextBox>("txtWebSearchKey").Text == WebTools.GetConfiguredKeyFilePath()
+                && Control<Button>("btnBrowseWebSearchKey").Text == "Select..."
+                && Control<Button>("btnCreateWebSearchKey").Text == "Create blank WebSearchKey.txt",
+                "Setting tab selects a web search key file and has a separate template button");
             Check(form.Controls.Find("lstHfRepos", true).Length == 0 && form.Controls.Find("btnUseSampleModel", true).Length == 0,
                 "The obsolete catalog and sample controls are gone");
             Check(Control<TextBox>("txtLocalServerUrl").Text == "http://localhost:8000/v3", "The displayed API address uses OVMS routes on loopback");
             Check(!Control<Button>("btnCancelActivity").Enabled, "Cancel starts disabled");
             var sourcePicker = Control<ComboBox>("cboOvmsSourceModel");
-            sourcePicker.SelectedIndex = 0;
-            Check(Control<ComboBox>("cboOvmsPipelineType").Text.Length > 0, "Choosing an OVMS preset updates its fields");
+            int qwen3VlIndex = sourcePicker.FindStringExact("Qwen/Qwen3-VL-8B-Instruct");
+            Check(qwen3VlIndex >= 0, "WinForms includes the Qwen3-VL-8B-Instruct preset");
+            sourcePicker.SelectedIndex = qwen3VlIndex;
+            Check(Control<ComboBox>("cboOvmsSourceFormat").Text == "HF export"
+                && Control<ComboBox>("cboOvmsTask").Text == "text_generation"
+                && Control<ComboBox>("cboOvmsPipelineType").Text == "VLM"
+                && Control<ComboBox>("cboOvmsWeightFormat").Text == "int8",
+                "Selecting Qwen3-VL-8B-Instruct fills the HF VLM int8 export fields");
             var target = Control<ComboBox>("cboWorkstationTarget");
             target.Items.Clear();
             target.Items.Add("CPU");
@@ -486,10 +971,77 @@ internal static class Checks
         }
     }
 
+    private static async Task CheckPullTransferAsync()
+    {
+        using Form1 form = new();
+        _ = form.Handle;
+        T Control<T>(string name) where T : Control => form.Controls.Find(name, true).OfType<T>().Single();
+        var ovms = (OvmsTab)typeof(Form1).GetField("_ovms", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        ovms.Initialize();
+        var downloads = typeof(Form1).GetField("_downloads", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        var address = Control<TextBox>("txtDownloadUrl");
+        var source = Control<ComboBox>("cboOvmsSourceModel");
+        var tabs = Control<TabControl>("tabMain");
+        var adviceField = typeof(DownloadTab).GetField("_advice", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var adviceAddressField = typeof(DownloadTab).GetField("_adviceAddress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        address.Text = "https://huggingface.co/example/model/blob/main/model-Q8_0.gguf";
+        adviceField.SetValue(downloads, new PullAdvice(DownloadRoute.Gguf, "GGUF", "example/model",
+            OvmsPull.OvmsSourceFormatGguf, "", ["model-Q8_0.gguf"]));
+        adviceAddressField.SetValue(downloads, address.Text);
+        typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(Control<Button>("btnPullFromDownloads"), [EventArgs.Empty]);
+        await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        Check(tabs.SelectedTab?.Name == "tabOvmsPull" && source.Text == "example/model"
+            && Control<ComboBox>("cboOvmsSourceFormat").Text == OvmsPull.OvmsSourceFormatGguf
+            && Control<TextBox>("txtOvmsGgufFilename").Text == "model-Q8_0.gguf",
+            "Convert transfers a file URL's model and applies the GGUF recommendation");
+
+        address.Text = "https://huggingface.co/example/converted/tree/main";
+        adviceField.SetValue(downloads, new PullAdvice(DownloadRoute.MissingTokenizer, "Convert the original", "example/original",
+            OvmsPull.OvmsSourceFormatExport, "VLM", []));
+        adviceAddressField.SetValue(downloads, address.Text);
+        typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(Control<Button>("btnPullFromDownloads"), [EventArgs.Empty]);
+        await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        Check(source.Text == "example/original" && Control<ComboBox>("cboOvmsSourceFormat").Text == OvmsPull.OvmsSourceFormatExport
+            && Control<ComboBox>("cboOvmsPipelineType").Text == "VLM" && Control<TextBox>("txtOvmsGgufFilename").Text == "",
+            "Original-model advice still replaces the source and clears the previous GGUF filename");
+
+        address.Text = "other/new-model";
+        using CancellationTokenSource canceled = new();
+        canceled.Cancel();
+        var transfer = (Task)typeof(Form1).GetMethod("SendToOvmsPullAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(form, [canceled.Token])!;
+        try { await transfer; }
+        catch (OperationCanceledException) { }
+        Check(transfer.IsCanceled && source.Text == "other/new-model" && tabs.SelectedTab?.Name == "tabOvmsPull"
+            && Control<Label>("lblOvmsPullStatus").Text.Contains("Check all settings"),
+            "The model is copied even when the recommendation lookup is canceled");
+
+        address.Text = "example/unknown";
+        adviceField.SetValue(downloads, new PullAdvice(DownloadRoute.Unknown, "No recognized model files", "", "", "", []));
+        adviceAddressField.SetValue(downloads, address.Text);
+        typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(Control<Button>("btnPullFromDownloads"), [EventArgs.Empty]);
+        await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        Check(source.Text == "example/unknown" && Control<RichTextBox>("txtOutput").Text.Contains("No recognized model files"),
+            "An unsupported recommendation remains visible without discarding the copied model");
+
+        address.Text = "https://example.com/model.gguf";
+        typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(Control<Button>("btnPullFromDownloads"), [EventArgs.Empty]);
+        await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        Check(source.Text == "example/unknown" && Control<RichTextBox>("txtOutput").Text.Contains("Enter a Hugging Face model address"),
+            "A direct file URL reports an error without replacing the model");
+        ((DownloadTab)downloads).Dispose();
+    }
+
     private static async Task CheckDownloadAddressesAsync()
     {
         using HttpClient client = new(new AddressResponses());
         ModelDownload download = new(client);
+        var bareRepo = (await download.FindAsync("owner/model", CancellationToken.None)).Files;
+        Check(bareRepo.Count == 3 && bareRepo.All(file => file.Address.AbsoluteUri.Contains("huggingface.co/owner/model/")), "Bare Hugging Face repository names resolve on huggingface.co");
         var repo = (await download.FindAsync("https://huggingface.co/owner/model", CancellationToken.None)).Files;
         Check(repo.Count == 3 && repo.All(file => file.Destination.Contains(Path.Combine("model", "main"))), "A model URL resolves its files under the model's main folder");
         var folder = (await download.FindAsync("https://huggingface.co/owner/model/tree/main/subfolder", CancellationToken.None)).Files;

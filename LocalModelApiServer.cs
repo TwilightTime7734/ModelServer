@@ -187,7 +187,7 @@ internal sealed class LocalModelApiServer : IDisposable
             if (model is null)
                 await WriteOpenAiErrorAsync(response, 404, "The requested model is not loaded.", "model_not_found", serverCancellation);
             else
-                await WriteJsonAsync(response, 200, new { id = model.Name, @object = "model", created = model.ModifiedAtUtc.ToUnixTimeSeconds(), owned_by = "OpenVINO Workbench" }, serverCancellation);
+                await WriteJsonAsync(response, 200, new { id = model.Name, @object = "model", created = model.ModifiedAtUtc.ToUnixTimeSeconds(), owned_by = "ModelStation" }, serverCancellation);
             return;
         }
 
@@ -885,7 +885,7 @@ internal sealed class LocalModelApiServer : IDisposable
         return new
         {
             status = "running",
-            server = "OpenVINO Workbench",
+            server = "ModelStation",
             protocol = "OpenAI-compatible",
             local_only = true,
             base_url = BaseUrl,
@@ -919,7 +919,7 @@ internal sealed class LocalModelApiServer : IDisposable
                 id = model.Name,
                 @object = "model",
                 created = model.ModifiedAtUtc.ToUnixTimeSeconds(),
-                owned_by = "OpenVINO Workbench",
+                owned_by = "ModelStation",
                 max_model_len = model.ContextWindowTokens,
                 context_length = model.ContextWindowTokens,
                 context_window = model.ContextWindowTokens,

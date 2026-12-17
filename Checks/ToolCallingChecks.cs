@@ -39,6 +39,24 @@ internal static class ToolCallingChecks
         return ToolCalling.FromRequest(document.RootElement);
     }
 
+    private static bool HasStreamProperty(string eventData, string name)
+    {
+        if (eventData == "[DONE]") return false;
+        using JsonDocument document = JsonDocument.Parse(eventData);
+        return ContainsProperty(document.RootElement, name);
+
+        static bool ContainsProperty(JsonElement element, string propertyName)
+        {
+            if (element.ValueKind == JsonValueKind.Object)
+                foreach (JsonProperty property in element.EnumerateObject())
+                    if (property.NameEquals(propertyName) && property.Value.ValueKind != JsonValueKind.Null
+                        || ContainsProperty(property.Value, propertyName)) return true;
+            if (element.ValueKind == JsonValueKind.Array)
+                return element.EnumerateArray().Any(item => ContainsProperty(item, propertyName));
+            return false;
+        }
+    }
+
     private static void Reject(Action action, string description)
     {
         try { action(); }
@@ -81,7 +99,42 @@ internal static class ToolCallingChecks
         // Closing-tag text inside JSON arguments must not terminate the surrounding call.
         Check(tools.Parse("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"</tool_call>\"}}</tool_call>").Calls.Count == 1,
             "JSON string contents do not break tool-call framing");
+        await RunFileToolResultChecksAsync();
         await CheckHttpAsync();
+    }
+
+    public static async Task RunFileToolResultChecksAsync()
+    {
+        string keyDirectory = Path.Combine(AppFiles.GetProjectDirectory(), "session-state");
+        Directory.CreateDirectory(keyDirectory);
+        string keyPath = Path.Combine(keyDirectory, $"web-search-keys-{Guid.NewGuid():N}.txt");
+        try
+        {
+            File.WriteAllText(keyPath, "Serper Search API-Key: serper-test\nBrave Search API-Key: brave-test\n");
+            WebTools selected = WebTools.Load(keyPath);
+            Check(selected.CanSearch && selected.Providers == "Brave and Serper"
+                && selected.KeyFilePath == Path.GetFullPath(keyPath), "Selected web search key files load Brave and Serper stubs");
+        }
+        finally
+        {
+            if (File.Exists(keyPath)) File.Delete(keyPath);
+        }
+        var files = new FileTools(_ => false) { Root = AppContext.BaseDirectory };
+        WebTools web = WebTools.Load();
+        var chatTools = new ChatTools(web, files, new CommandTool(files, _ => false, () => false));
+        string instructions = chatTools.Instructions();
+        Check(chatTools.RequiresToolCall("Please list the files in the working folder"),
+            "File-listing requests require the file tools");
+        Check(chatTools.RequiresToolCall("Run a system call in the terminal"),
+            "System-call requests require the command tool");
+        Check(!chatTools.RequiresToolCall("The latest test is ready"),
+            "Ordinary text does not spuriously require a tool");
+        Check(!web.CanSearch || chatTools.RequiresToolCall("Search the web for the latest weather"),
+            "Current-information requests require web search when a provider key is configured");
+        Check(instructions.Contains("call the appropriate file tool before answering")
+            && instructions.Contains("Never say you listed, read, or changed files until the tool returned a result"),
+            "File requests require a tool result before the assistant claims completion");
+        await CheckToolResultsVisibleAsync(chatTools);
     }
 
     private static async Task CheckHttpAsync()
@@ -149,12 +202,15 @@ internal static class ToolCallingChecks
                     string sse = await stream.Content.ReadAsStringAsync();
                     string[] events = sse.Split('\n').Where(s => s.StartsWith("data: ")).Select(s => s[6..]).ToArray();
                     Check(events[^1] == "[DONE]" && events.Count(e => e == "[DONE]") == 1, "Tool stream terminates once");
-                    using var callEvent = JsonDocument.Parse(events[1]);
+                    int callIndex = Array.FindIndex(events, e => HasStreamProperty(e, "tool_calls"));
+                    int finishIndex = Array.FindIndex(events, e => HasStreamProperty(e, "finish_reason"));
+                    int usageIndex = Array.FindIndex(events, e => HasStreamProperty(e, "usage"));
+                    using var callEvent = JsonDocument.Parse(events[callIndex]);
                     var calls = callEvent.RootElement.GetProperty("choices")[0].GetProperty("delta").GetProperty("tool_calls");
                     Check(calls.GetArrayLength() == 2 && calls[0].GetProperty("index").GetInt32() == 0 && calls[1].GetProperty("index").GetInt32() == 1,
                         "Fragmented model output becomes indexed SSE tool calls");
-                    using var finish = JsonDocument.Parse(events[2]);
-                    using var usage = JsonDocument.Parse(events[3]);
+                    using var finish = JsonDocument.Parse(events[finishIndex]);
+                    using var usage = JsonDocument.Parse(events[usageIndex]);
                     Check(finish.RootElement.GetProperty("choices")[0].GetProperty("finish_reason").GetString() == "tool_calls"
                         && usage.RootElement.GetProperty("usage").GetProperty("total_tokens").GetInt32() == 30, "Tool stream reports finish reason and token usage");
                 }
@@ -173,5 +229,75 @@ internal static class ToolCallingChecks
             Check(invalidRequest.StatusCode == HttpStatusCode.BadRequest, "Malformed tool definitions return HTTP 400");
         }
         finally { await server.StopAsync(); }
+    }
+
+    private static async Task CheckToolResultsVisibleAsync(ChatTools tools)
+    {
+        using TcpListener probe = new(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using HttpListener listener = new();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        const string toolCall = """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-list","type":"function","function":{"name":"list_files","arguments":"{\"path\":\".\"}"}}]}}]}
+
+            data: [DONE]
+
+            """;
+        const string commandCall = """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-command","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"echo safe\",\"shell\":\"cmd\"}"}}]}}]}
+
+            data: [DONE]
+
+            """;
+        const string answer = """
+            data: {"choices":[{"delta":{"content":"The tool returned."}}]}
+
+            data: [DONE]
+
+            """;
+        Task serve = Task.Run(async () =>
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                var context = await listener.GetContextAsync();
+                using (var reader = new StreamReader(context.Request.InputStream))
+                using (JsonDocument request = JsonDocument.Parse(await reader.ReadToEndAsync()))
+                    Check(request.RootElement.GetProperty("tool_choice").GetString() == (i is 0 or 2 or 4 ? "required" : "auto"),
+                        "Explicit tool requests are sent as required; tool follow-ups return to automatic choice");
+                context.Response.ContentType = "text/event-stream";
+                using (var writer = new StreamWriter(context.Response.OutputStream))
+                {
+                    await writer.WriteAsync(i switch { 0 => toolCall, 2 => commandCall, _ => answer });
+                    await writer.FlushAsync();
+                }
+                context.Response.Close();
+            }
+        });
+        List<string> results = [];
+        var chat = new OvmsChat();
+        ChatEndpoint endpoint = ChatEndpoint.OpenVino(new Uri($"http://127.0.0.1:{port}/"));
+        Action<string, string> capture = (name, result) => results.Add($"{name}: {result}");
+        await chat.SendAsync(endpoint, "fixture", "List the files", [], tools,
+            _ => { }, _ => { }, capture, _ => { }, CancellationToken.None);
+        await chat.SendAsync(endpoint, "fixture", "Run a command in the terminal", [], tools,
+            _ => { }, _ => { }, capture, _ => { }, CancellationToken.None);
+        bool missingCallRejected = false;
+        try
+        {
+            await chat.SendAsync(endpoint, "fixture", "List the files again", [], tools,
+                _ => { }, _ => { }, capture, _ => { }, CancellationToken.None);
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("did not call a tool", StringComparison.Ordinal))
+        {
+            missingCallRejected = true;
+        }
+        await serve;
+        Check(results.Count == 2 && results[0].StartsWith("list_files: Contents of ", StringComparison.Ordinal)
+            && results[1] == "run_command: Error: the user did not allow this command.",
+            "File and command tool results are delivered to the transcript during tool round trips");
+        Check(missingCallRejected, "A model that only claims to use a requested tool is reported as an error");
     }
 }

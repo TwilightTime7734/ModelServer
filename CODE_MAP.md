@@ -8,14 +8,17 @@
 | `Form1.Designer.cs` | Controls, layout, and named event hookups. |
 | `Workstation/WorkstationTab.cs` | Select folders and targets, discover devices, load a model into OVMS. |
 | `Workstation/OvmsServer.cs` | Start, watch, and stop the `ovms.exe` process that serves the selected model. |
-| `Chat/ChatTab.cs` | Chat tab: model list, transcript, images, send. |
-| `Chat/OvmsChat.cs` | Streamed `/v3/chat/completions` calls and conversation history. |
+| `Chat/ChatTab.cs` | Chat tab: model list from OVMS, transcript, images, send. |
+| `Chat/ChatEndpoint.cs` | OpenAI-compatible API routes and optional bearer authentication per chat endpoint. |
+| `Chat/OvmsChat.cs` | Streamed OVMS chat completions (`/v3`) and conversation history. |
 | `Downloads/DownloadTab.cs` | Find and download actions with progress. |
 | `OVMS_Pull/OvmsTab.cs` | Presets, settings fields, command preview, and starting a pull. |
 | `Runtime/ModelSession.cs` | Model folder resolution (`Resolve`). The in-app loader is no longer used by the UI. |
 | `Runtime/ChatModel.cs` | Cache and use one LLM or VLM pipeline. |
 | `Runtime/ModelImages.cs` | Load chat image attachments and own their RGB image tensors. |
-| `Runtime/OpenVinoRuntime.cs` | Configure the bundled native runtime. |
+| `Runtime/OpenVinoRuntime.cs` | Configure the native runtime from NuGet packages. |
+| `Runtime/OvmsInstaller.cs` | Download and verify the official OVMS package when needed. |
+| `OpenVINO/CSharp/` | OpenVINO C API and GenAI managed bindings used by the app. |
 | `Workstation/WorkstationInfo.cs` | OpenVINO device choices and multi-GPU settings. |
 | `Downloads/ModelDownload.cs` | Parse model URLs and obtain Hugging Face file lists. |
 | `Downloads/FileDownload.cs` | Transfer and validate files; remove interrupted partial files. |
@@ -31,7 +34,7 @@
 Use the .NET 10 SDK on Windows. The app requires Windows Desktop and ASP.NET Core 10 runtimes. The build supplies OpenVINO native packages.
 
 ```powershell
-dotnet build 'WorkStationC#.csproj'
+dotnet build 'ModelStation.csproj'
 dotnet run --project 'Checks/WorkstationChecks.csproj'
 ```
 
@@ -39,16 +42,16 @@ The checks cover downloads and URLs, configuration, model classification, OVMS a
 
 ## Optional web search keys
 
-Chat can use Brave Search or Serper for web search. Create `SearchApiKeys.txt` in the project directory for local development, or next to the executable for a published app, with either or both keys:
+Chat can use Brave Search or Serper for web search. On the Setting tab, select a private `WebSearchKey.txt` file or create a blank template. It uses these labels:
 
 ```text
-Brave Search API-Key: YOUR_BRAVE_API_KEY
 Serper Search API-Key: YOUR_SERPER_API_KEY
+Brave Search API-Key: YOUR_BRAVE_API_KEY
 ```
 
 Obtain your own keys from [Brave Search API](https://brave.com/search/api/) and/or [Serper](https://serper.dev/). Omit a line or leave its value blank if you do not use that provider. Brave is tried first; Serper is used if Brave fails and a Serper key is configured. Without either key, web search is unavailable, but reading web pages remains available.
 
-The app checks next to the executable first, then the project directory. A local build copies the project file next to the executable; update that copy too or rebuild after changing a key. The file is Git-ignored and excluded from publish output. Never commit it, force-add it, or distribute it with a release; check existing publish directories for leftover copies before sharing them.
+The selected file path is saved in `workbench.cfg` and changes take effect immediately. If no file has been selected, existing `WebSearchKey.txt` locations are checked before the legacy `SearchApiKeys.txt` locations. Key files are Git-ignored and excluded from publish output. Never commit or distribute them with a release.
 
 ## Model checks
 
@@ -67,6 +70,6 @@ dotnet run --project 'Checks/WorkstationChecks.csproj' -- '<model-directory>' 'G
 - Streaming forwards native callbacks immediately as flushed SSE events, with cancellation, finish reasons, and optional token usage. Text-only chat preserves message roles; text completions use a plain prompt.
 - Vision chat accepts base64 image data URLs and HTTP(S) image URLs, converts images to RGB, and supplies them to the loaded VLM. Image markers preserve attachment order in the VLM text transcript. Image generation/editing endpoints still return HTTP 501.
 - Downloads use a URL, Find, and Download. The catalog browser, file inspector, bookmarks, and separate download Cancel button are removed. The shared Cancel button stops the active operation.
-- `workbench.cfg` stores the model root. Existing unrelated config lines are preserved. `ovms-settings.json` holds OVMS defaults, presets, paths, and expected package versions.
+- `workbench.cfg` stores the model root. Existing unrelated config lines are preserved. `ovms-settings.json` holds OVMS defaults, presets, paths, and historical package versions; Check Stack tests the exporter rather than enforcing those versions.
 - Downloads use `<model-root>/<model>/main/...`.
 - Closing the app cancels active work, stops the server, waits for native work, and releases the model.

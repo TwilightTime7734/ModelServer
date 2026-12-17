@@ -32,15 +32,7 @@ internal sealed class ModelDownload(HttpClient client)
             return new([new(uri, BuildDirectWebFileDownloadPath(uri, fileName))], null);
         }
 
-        string[] parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.UnescapeDataString).ToArray();
-        if (parts.Length < 2) throw new ArgumentException("Include the owner and model name in the Hugging Face URL.");
-        string repo = $"{parts[0]}/{parts[1]}";
-        string revision = parts.Length >= 4 ? parts[3] : "main";
-        string relativePath = string.Join('/', parts.Skip(4));
-        string mode = parts.Length > 2 ? parts[2] : "tree";
-        if (mode is not ("tree" or "blob" or "resolve")) throw new ArgumentException("Use a model, tree, or file URL.");
-
-        if (mode is "blob" or "resolve" && relativePath.Length == 0) throw new ArgumentException("The URL is missing the filename.");
+        var (repo, revision, relativePath, mode) = ParseHuggingFaceAddress(uri);
 
         // The model information also says what the repository holds, which decides the advice below.
         using var modelInfo = await client.GetAsync($"https://huggingface.co/api/models/{EscapePath(repo)}?revision={Uri.EscapeDataString(revision)}", cancellationToken);
@@ -59,6 +51,21 @@ internal sealed class ModelDownload(HttpClient client)
         return new(files.Select(file => new FileToDownload(
             new Uri($"https://huggingface.co/{EscapePath(repo)}/resolve/{Uri.EscapeDataString(revision)}/{EscapePath(file)}"),
             BuildModelFileDownloadPath(repo, file, revision))).ToArray(), advice);
+    }
+
+    internal static (string Repo, string Revision, string RelativePath, string Mode) ParseHuggingFaceAddress(Uri uri)
+    {
+        if (!uri.Host.Equals("huggingface.co", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Enter a Hugging Face model address for OVMS Pull.");
+        string[] parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.UnescapeDataString).ToArray();
+        if (parts.Length < 2) throw new ArgumentException("Include the owner and model name in the Hugging Face URL.");
+        string repo = $"{parts[0]}/{parts[1]}";
+        string revision = parts.Length >= 4 ? parts[3] : "main";
+        string relativePath = string.Join('/', parts.Skip(4));
+        string mode = parts.Length > 2 ? parts[2] : "tree";
+        if (mode is not ("tree" or "blob" or "resolve")) throw new ArgumentException("Use a model, tree, or file URL.");
+        if (mode is "blob" or "resolve" && relativePath.Length == 0) throw new ArgumentException("The URL is missing the filename.");
+        return (repo, revision, relativePath, mode);
     }
 
     // Decides whether a repository can be downloaded as is or should go through OVMS Pull.

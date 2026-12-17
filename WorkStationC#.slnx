@@ -1,4 +1,0 @@
-<Solution>
-  <Project Path="WorkStationC#.csproj" />
-  <Project Path="OpenVINO.CSharp.API/OpenVINO.CSharp.API.csproj" />
-</Solution>

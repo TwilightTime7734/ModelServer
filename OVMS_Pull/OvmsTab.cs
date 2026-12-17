@@ -17,6 +17,8 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         var settings = LoadSettings();
         _settings = settings;
         _initializing = true;
+        executable.PlaceholderText = "Automatic OVMS download (leave blank)";
+        python.PlaceholderText = "Python folder beside OVMS (leave blank)";
         executable.Text = settings.OvmsExecutable;
         python.Text = settings.PythonRuntimePath;
         exportTools.Text = settings.ExportToolsPath;
@@ -30,6 +32,9 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         log.Text = settings.LogPath;
         overwrite.Checked = settings.OverwriteModels;
         debug.Checked = settings.DebugLogging;
+        executable.Leave += (_, _) => SavePathSettings();
+        python.Leave += (_, _) => SavePathSettings();
+        exportTools.Leave += (_, _) => SavePathSettings();
         _initializing = false;
     }
 
@@ -45,7 +50,6 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         if (_initializing || _settings is null) return;
         var preset = _settings.Commands.FirstOrDefault(item => item.SourceModel.Equals(source.Text, StringComparison.OrdinalIgnoreCase));
         if (preset is null) return;
-        SetIfPresent(executable, preset.OvmsExecutable);
         sourceFormat.Text = FirstText(preset.SourceFormat, preset.GgufFilename.Length > 0 ? OvmsSourceFormatGguf : OvmsSourceFormatExport);
         SetIfPresent(task, preset.Task);
         SetIfPresent(pipeline, preset.PipelineType);
@@ -56,6 +60,12 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         overwrite.Checked = preset.OverwriteModels;
         debug.Checked = preset.LogLevel.Equals("DEBUG", StringComparison.OrdinalIgnoreCase);
         status.Text = $"Preset: {source.Text}";
+    }
+
+    public void PrefillSource(string sourceModel)
+    {
+        source.Text = sourceModel;
+        status.Text = "Model copied from Downloads. Check all settings before starting the pull.";
     }
 
     // Fills the pull settings from the Downloads tab's recommendation; the user reviews them and presses Start Pull.
@@ -86,8 +96,20 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         if (!string.IsNullOrWhiteSpace(value)) control.Text = value;
     }
 
+    private void SavePathSettings()
+    {
+        if (_settings is null || _initializing) return;
+        _settings.OvmsExecutable = executable.Text.Trim();
+        _settings.PythonRuntimePath = python.Text.Trim();
+        _settings.ExportToolsPath = exportTools.Text.Trim();
+        SaveSettings(_settings);
+    }
+
+    public void SavePathSettingsFromBrowse() => SavePathSettings();
+
     internal OvmsPullPlan BuildPlan()
     {
+        SavePathSettings();
         bool isGguf = sourceFormat.Text == OvmsSourceFormatGguf;
         if (string.IsNullOrWhiteSpace(source.Text) || string.IsNullOrWhiteSpace(task.Text))
             throw new InvalidOperationException("Enter a source model and task.");
@@ -95,10 +117,11 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         if (!isGguf && (string.IsNullOrWhiteSpace(pipeline.Text) || string.IsNullOrWhiteSpace(weights.Text)))
             throw new InvalidOperationException("Choose a pipeline and weight format.");
         string modelRoot = ExpandPathText(repository.Text);
+        var paths = ResolveOvmsPaths(executable.Text, python.Text, OvmsInstaller.DefaultDirectory);
         return new()
         {
-            OvmsExecutable = ExpandPathText(executable.Text),
-            PythonRuntimePath = ExpandPathText(python.Text),
+            OvmsExecutable = paths.Executable,
+            PythonRuntimePath = paths.PythonFolder,
             ExportToolsPath = ExpandPathText(exportTools.Text),
             ModelRepositoryPath = modelRoot,
             SourceModel = source.Text.Trim(),
@@ -118,22 +141,22 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         status.Text = "Command shown in Output.";
     }
 
-    private async Task<bool> CheckAsync(OvmsPullPlan plan)
+    private async Task<bool> CheckAsync(OvmsPullPlan plan, CancellationToken cancellationToken)
     {
+        await OvmsInstaller.EnsureAvailableAsync(executable.Text, output, cancellationToken);
         ValidateOvmsPullPlan(plan);
         var result = await CheckOvmsPullVersionStackAsync(plan);
         foreach (string line in result.Lines) output(line);
-        foreach (string command in result.RepairCommands) output(command);
         status.Text = result.CanRunPull ? "Stack check passed." : "Stack check failed. See Output.";
         return result.CanRunPull;
     }
 
-    public async Task CheckAsync() => await CheckAsync(BuildPlan());
+    public async Task CheckAsync(CancellationToken cancellationToken) => await CheckAsync(BuildPlan(), cancellationToken);
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         var plan = BuildPlan();
-        if (!await CheckAsync(plan)) return;
+        if (!await CheckAsync(plan, cancellationToken)) return;
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(plan.ModelRepositoryPath);
         if (!string.IsNullOrWhiteSpace(plan.LogPath)) Directory.CreateDirectory(Path.GetDirectoryName(plan.LogPath)!);

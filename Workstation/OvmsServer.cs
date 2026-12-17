@@ -25,9 +25,9 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
         "--model_name", modelName,
         "--task", task,
         "--target_device", device,
-        "--rest_bind_address", "127.0.0.1",
+        "--rest_bind_address", address.Host,
         "--rest_port", address.Port.ToString(),
-        "--grpc_bind_address", "127.0.0.1",
+        "--grpc_bind_address", address.Host,
         "--port", (address.Port + 1000).ToString(),
         .. extraArguments ?? [],
     ];
@@ -67,12 +67,15 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
     public async Task StartAsync(string executable, string pythonFolder, string modelPath, string modelName,
         string task, string device, Uri address, IReadOnlyList<string> extraArguments, CancellationToken cancellationToken)
     {
+        if (IsRunning) throw new InvalidOperationException("This OVMS slot is already running. Unload it before starting another model.");
         await StopAsync();
-        executable = ExpandPathText(executable.Trim());
-        pythonFolder = ExpandPathText(pythonFolder.Trim());
-        if (!File.Exists(executable)) throw new FileNotFoundException($"The OVMS program was not found: {executable}. Set it on the OVMS Pull tab.");
         if (await IsAnsweringAsync(address, cancellationToken))
             throw new InvalidOperationException($"Another server is already using {address}. Stop it first, or press Connect to chat with it.");
+        if (task == "text_generation" && PhiEndTokens.Update(modelPath))
+            output($"Updated {Path.Combine(modelPath, "generation_config.json")} with Phi chat end tokens.");
+        await OvmsInstaller.EnsureAvailableAsync(executable, output, cancellationToken);
+        (executable, pythonFolder) = OvmsPull.ResolveOvmsPaths(executable, pythonFolder, OvmsInstaller.DefaultDirectory);
+        if (!File.Exists(executable)) throw new FileNotFoundException($"The OVMS program was not found: {executable}. Check the OVMS program on the Setting tab.");
 
         string ovmsFolder = Path.GetDirectoryName(executable)!;
         ProcessStartInfo info = new(executable)
@@ -244,9 +247,16 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
             if (!process.HasExited)
             {
                 output("Stopping OVMS...");
-                process.Kill(entireProcessTree: true);
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { } // It exited on its own just now.
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                await process.WaitForExitAsync(timeout.Token);
+                try { await process.WaitForExitAsync(timeout.Token); }
+                catch (OperationCanceledException)
+                {
+                    // Not worth failing an unload or app shutdown over: the kill was sent, so it is going away.
+                    output($"OVMS (process {process.Id}) has not exited after 15 seconds. If it is still running, end it in Task Manager.");
+                    return;
+                }
             }
             output("OVMS stopped. The model is unloaded.");
         }

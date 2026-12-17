@@ -26,6 +26,13 @@ internal sealed class DownloadTab(TextBox address, ProgressBar progress, Label s
         }
     }
 
+    public string GetSourceModel()
+    {
+        if (!TryNormalizeDownloadWebAddress(address.Text, out Uri? uri, out string error))
+            throw new ArgumentException(error);
+        return ModelDownload.ParseHuggingFaceAddress(uri!).Repo;
+    }
+
     // The advice for the address in the box, looking it up when Find has not been pressed for it yet.
     public async Task<PullAdvice?> GetAdviceAsync(CancellationToken cancellationToken)
     {

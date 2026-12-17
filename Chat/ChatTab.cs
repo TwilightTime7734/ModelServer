@@ -4,31 +4,55 @@ using System.Text;
 
 namespace WorkStationC_;
 
-internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, ComboBox model, RichTextBox transcript,
-    TextBox input, Label images, Label folder, Button send, CheckBox useTools, CheckBox runCommandsWithoutAsking,
-    Func<int?> contextTokens, Action<string> output)
+internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Func<IEnumerable<Uri>> modelAddresses,
+    ComboBox model, RichTextBox transcript, TextBox input, Label images, Label folder, Label speed, Button send,
+    CheckBox useTools, CheckBox runCommandsWithoutAsking, Func<Uri, int?> contextTokens, Action<string> output)
 {
+    private sealed record ChatModelChoice(string Name, ChatEndpoint Endpoint, bool IsDuplicate)
+    {
+        public override string ToString() => IsDuplicate ? $"{Name} ({Endpoint.Address.Authority})" : Name;
+    }
+
+    private sealed record ServerModels(ChatEndpoint Endpoint, string[] Models, bool Answered, string? Error = null);
     // Conversation size kept below 60% of what the model's reserved working memory holds (room for the
     // reply, tool results, and instructions), and at most 32,000 tokens so each message stays quick.
     private const int DefaultBudget = 24_000;
     private const int MaxBudget = 32_000;
 
-    private int TokenBudget() => contextTokens() is { } tokens
+    private int TokenBudget(Uri address) => contextTokens(address) is { } tokens
         ? Math.Clamp(tokens / 10 * 6, 4_000, MaxBudget)
         : DefaultBudget;
 
+    private Uri? _modelAddress;
+    private ChatModelChoice? _lastLocalChoice;
+    private string? _conversationEndpoint;
+    private string? _conversationModel;
     private readonly List<string> _images = [];
     private readonly StringBuilder _pendingReply = new();
     private readonly Stopwatch _lastReplyDraw = Stopwatch.StartNew();
     private readonly FileTools _files = new(question => AskPermission(transcript, question));
-    private ChatTools Tools => new(web, _files,
+    private WebTools _web = web;
+    private ChatTools Tools => new(_web, _files,
         new CommandTool(_files, question => AskPermission(transcript, question), () => runCommandsWithoutAsking.Checked));
 
     public bool IsReplying { get; private set; }
 
-    public void ShowToolStatus() => output(web.CanSearch
-        ? $"Chat web tools: search with {web.Providers} (keys from {WebTools.KeyFileName}) and read web pages."
-        : $"Chat web tools: no search keys found in {WebTools.KeyFileName}; only page reading is available.");
+    public void UpdateWebTools(WebTools web)
+    {
+        _web = web;
+        ShowToolStatus();
+    }
+
+    public void ShowToolStatus()
+    {
+        string search = _web.CanSearch
+            ? $"web search with {_web.Providers} (keys from {_web.KeyFilePath})"
+            : $"web search unavailable (no keys found in {_web.KeyFilePath})";
+        string local = _files.Root is null
+            ? "file and command tools are off until you choose a Working Folder"
+            : $"file tools are available in {_files.Root}; commands {(runCommandsWithoutAsking.Checked ? "run without asking" : "require approval")}";
+        output($"Chat tools {(useTools.Checked ? "enabled" : "disabled")}: {search}; web page reading available; {local}.");
+    }
 
     public void ChooseFolder()
     {
@@ -44,6 +68,7 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Co
         // The folder path is only known at runtime.
         folder.Text = $"Working folder: {_files.Root}";
         output($"Chat working folder: {_files.Root}. The model can list, read, and write files there and in its subfolders. Anything else asks you first.");
+        ShowToolStatus();
     }
 
     public void ClearFolder()
@@ -51,6 +76,7 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Co
         _files.Root = null;
         folder.Text = "Working folder: none (the model cannot use your files)";
         output("Chat working folder cleared.");
+        ShowToolStatus();
     }
 
     // Yes allows this one action, No refuses it, and Cancel stops the whole reply.
@@ -66,41 +92,82 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Co
 
     public async Task RefreshAsync(CancellationToken cancellationToken)
     {
-        string previous = model.Text;
-        string[] models;
-        try { models = await OvmsChat.ListModelsAsync(address(), cancellationToken); }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        Uri currentAddress = address();
+        if (_modelAddress is not null && _modelAddress != currentAddress) NewChat();
+        _modelAddress = currentAddress;
+        ChatModelChoice? previous = _lastLocalChoice ?? model.SelectedItem as ChatModelChoice;
+        ChatEndpoint[] endpoints = modelAddresses().Append(currentAddress).Select(ChatEndpoint.OpenVino).ToArray();
+        endpoints = endpoints.GroupBy(EndpointKey, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
+        ServerModels[] servers = await Task.WhenAll(endpoints.Select(ListModelsAsync));
+        foreach (var server in servers.Where(server => server.Error is not null))
+            output($"Could not list models from {server.Endpoint.Address.Authority} ({server.Endpoint.ApiVersion}): {server.Error}");
+        ChatModelChoice[] choices = servers.Where(server => server.Answered)
+            .SelectMany(server => server.Models.Select(name => (name, server.Endpoint)))
+            .GroupBy(choice => choice.name, StringComparer.OrdinalIgnoreCase)
+            .SelectMany(group => group.Select(choice => new ChatModelChoice(choice.name, choice.Endpoint, group.Count() > 1)))
+            .ToArray();
+        model.Items.Clear();
+        model.Items.AddRange(choices);
+        if (choices.Length == 0)
         {
-            model.Items.Clear();
-            output($"No OVMS server is answering at {address()}. Load a model on Workstation first.");
+            if (servers.Any(server => server.Answered)) output("The selected OVMS server has no models yet.");
+            else output($"No local OVMS server is answering at {currentAddress}.");
             return;
         }
-        model.Items.Clear();
-        model.Items.AddRange(models);
-        if (models.Length == 0) { output("The server is running but has no models yet."); return; }
-        model.SelectedIndex = Math.Max(0, model.Items.IndexOf(previous));
-        output($"Chat models: {string.Join(", ", models)}");
+        int selected = Array.FindIndex(choices, choice => previous is not null &&
+            choice.Name == previous.Name && EndpointKey(choice.Endpoint) == EndpointKey(previous.Endpoint));
+        if (previous is not null && selected < 0) NewChat();
+        model.SelectedIndex = selected >= 0 ? selected : 0;
+        _lastLocalChoice = model.SelectedItem as ChatModelChoice;
+        output($"Chat OVMS models: {string.Join(", ", choices.Select(choice => choice.ToString()))}");
+
+        async Task<ServerModels> ListModelsAsync(ChatEndpoint endpoint)
+        {
+            try
+            {
+                string[] available = await OvmsChat.ListModelsAsync(endpoint, cancellationToken);
+                return new ServerModels(endpoint, available, true);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                return new ServerModels(endpoint, [], false, ex.Message);
+            }
+        }
+    }
+
+    private static string EndpointKey(ChatEndpoint endpoint)
+    {
+        string host = endpoint.Address.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ? "127.0.0.1" : endpoint.Address.Host;
+        return $"{endpoint.Address.Scheme}://{host}:{endpoint.Address.Port}/{endpoint.ApiVersion}";
     }
 
     public async Task SendAsync(CancellationToken cancellationToken)
     {
         string text = input.Text.Trim();
         if (text.Length == 0) return;
-        if (model.Items.Count == 0) await RefreshAsync(cancellationToken);
-        if (model.Text.Length == 0) throw new InvalidOperationException("Choose a model on the Chat tab first.");
+        if (model.Items.Count == 0 || _modelAddress != address()) await RefreshAsync(cancellationToken);
+        if (model.SelectedItem is not ChatModelChoice choice) throw new InvalidOperationException("Choose a model on the Chat tab first.");
+        string endpointKey = EndpointKey(choice.Endpoint);
+        if (_conversationEndpoint != endpointKey || _conversationModel != choice.Name)
+        {
+            NewChat();
+            _conversationEndpoint = endpointKey;
+            _conversationModel = choice.Name;
+        }
         string[] attached = [.. _images];
-        Append($"You: {text}{(attached.Length > 0 ? $"  [{attached.Length} image(s)]" : string.Empty)}{Environment.NewLine}", Color.SteelBlue);
+        Append($"You: {text}{(attached.Length > 0 ? $"  [{attached.Length} image(s)]" : string.Empty)}{Environment.NewLine}", Color.LightSkyBlue);
         input.Clear();
         ClearImages();
-        Append($"{model.Text}: ", Color.DarkGreen);
+        Append($"{choice.Name}: ", Color.LightGreen);
         // While a reply is coming in, the Send button stops it. The text changes so that is obvious.
         IsReplying = true;
         send.Text = "Stop";
+        UpdateSpeed(null);
         try
         {
-            chat.TokenBudget = TokenBudget();
-            await chat.SendAsync(address(), model.Text, text, attached, useTools.Checked ? Tools : null,
-                AppendReply, AppendToolNote, cancellationToken);
+            chat.TokenBudget = TokenBudget(choice.Endpoint.Address);
+            await chat.SendAsync(choice.Endpoint, choice.Name, text, attached, useTools.Checked ? Tools : null,
+                AppendReply, AppendToolNote, AppendToolResult, UpdateSpeed, cancellationToken);
             if (chat.LastDroppedExchanges > 0)
                 output($"Removed the {chat.LastDroppedExchanges} oldest exchange(s) to keep the conversation within the model's working memory.");
             int tokens = chat.ConversationCharacters / 4;
@@ -109,27 +176,27 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Co
         catch (OperationCanceledException)
         {
             FlushReply();
-            Append($"{Environment.NewLine}(stopped)", Color.Gray);
+            Append($"{Environment.NewLine}(stopped)", Color.Silver);
             throw;
         }
         catch (RepeatingReplyException ex)
         {
             FlushReply();
-            Append($"{Environment.NewLine}({ex.Message})", Color.DarkOrange);
+            Append($"{Environment.NewLine}({ex.Message})", Color.Gold);
             output(ex.Message);
             return;
         }
         catch (Exception ex)
         {
             FlushReply();
-            Append($"{Environment.NewLine}(error: {ex.Message})", Color.Firebrick);
+            Append($"{Environment.NewLine}(error: {ex.Message})", Color.Salmon);
             throw;
         }
         finally
         {
             FlushReply();
             Append(Environment.NewLine + Environment.NewLine, transcript.ForeColor);
-            send.Text = "Send Message";
+            send.Text = "Send";
             IsReplying = false;
         }
     }
@@ -152,7 +219,12 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Co
         chat.Clear();
         transcript.Clear();
         ClearImages();
+        UpdateSpeed(null);
     }
+
+    private void UpdateSpeed(double? tokensPerSecond) => speed.Text = tokensPerSecond is double value
+        ? $"Tokens/sec: {value:N1} (last request, including prompt processing)"
+        : "Tokens/sec: unavailable";
 
     private void ClearImages()
     {
@@ -171,7 +243,13 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Co
     private void AppendToolNote(string note)
     {
         FlushReply();
-        Append($"{Environment.NewLine}[{note}]{Environment.NewLine}", Color.Gray);
+        Append($"{Environment.NewLine}[{note}]{Environment.NewLine}", Color.Silver);
+    }
+
+    private void AppendToolResult(string name, string result)
+    {
+        FlushReply();
+        Append($"Tool result ({name}):{Environment.NewLine}{result}{Environment.NewLine}", Color.Silver);
     }
 
     private void FlushReply()

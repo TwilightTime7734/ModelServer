@@ -1,4 +1,4 @@
-# WorkStationC# - Codex Project Context
+# ModelStation - Codex Project Context
 
 This file is the working source of truth for future Codex/ChatGPT sessions. Keep it clean, current, and practical. Remove stale notes instead of adding contradictory layers.
 
@@ -10,7 +10,7 @@ This file is the working source of truth for future Codex/ChatGPT sessions. Keep
 - `Form1.cs` is now about 150 lines of startup, named handlers, output, progress, and shutdown. Keep feature logic in the tab classes and runtime services. See `CODE_MAP.md`.
 - `ModelSession` owns the loaded model and serializes loading, server generation, and disposal. The model folder and target controls are the selection; changing them takes effect on the next Load Model action. `ChatModel` owns the cached GenAI pipeline.
 - Downloads share one file-transfer routine. Native OpenVINO models are read directly by OpenVINO Core before marking them loaded.
-- OVMS defaults, four model presets, and expected package versions live in `ovms-settings.json`; an ignored `ovms-settings.local.json` can override them for a particular machine.
+- OVMS defaults and model presets live in `ovms-settings.json`; an ignored `ovms-settings.local.json` can override them for a particular machine. Stored version expectations are historical and are not enforced by Check Stack.
 - The local API uses ASP.NET Core Kestrel, binds only to loopback, and exposes only the model loaded on Workstation. Requests never scan folders or switch models automatically.
 - The local API exposes model listing/retrieval, chat completions, and text completions under both OVMS-style `/v3` and existing `/v1` paths. Native generation callbacks now stream immediately as flushed SSE events. Disconnects cancel generation; optional usage chunks report native token counts. LLM chat retains message roles. See `LocalServer/README.md` for Open WebUI setup and the remaining OVMS feature limitations.
 - Vision chat accepts image attachments as base64 data URLs or HTTP(S) URLs. `Runtime/ModelImages.cs` decodes them to RGB tensors and owns their lifetime through generation. Text-only models reject image input. VLM uses the supported C Generate entry point with a role-labeled transcript and ordered image markers.
@@ -22,10 +22,10 @@ These rules must never be removed, shortened away, or overridden during context 
 
 - `Form1.Designer.cs` owns UI design: control creation, layout, sizing, labels, colors, fonts, anchors, docking, tab order, and named event hookups.
 - `Form1.cs` owns the actual `Form1 : Form` code-behind: constructor/bootstrap, named event handlers, shared form behavior, tab behavior, and runtime plumbing that still genuinely belongs to the form.
-- Do not create new `MainForm.*.cs` or other `partial Form1` behavior files. Visual Studio Community previously classified additional partial `Form1` files as Designer Forms and wrote bad `WorkStationC#.csproj.user` metadata.
+- Do not create new `MainForm.*.cs` or other `partial Form1` behavior files. Visual Studio Community previously classified additional partial `Form1` files as Designer Forms and wrote bad project user metadata.
 - Large behavior must move into normal non-Form helper/controller/service classes that do not inherit from `Form` and are not `partial class Form1`.
 - Keep Designer event hookups named, with thin named handlers in `Form1.cs` delegating to the appropriate class.
-- `WorkStationC#.csproj.user` is per-user Visual Studio state and must not be treated as project source. It is ignored by `.gitignore`; if Visual Studio recreates it with stale form metadata, close Visual Studio and delete the `.csproj.user` file.
+- `ModelStation.csproj.user` is per-user Visual Studio state and must not be treated as project source. It is ignored by `.gitignore`; if Visual Studio recreates it with stale form metadata, close Visual Studio and delete the `.csproj.user` file.
 - Every user-interface control event must use a named event-handler method implemented in `Form1.cs`.
 - Do not use lambdas or anonymous delegates for control events such as `Click`, `TextChanged`, `SelectedIndexChanged`, drag/drop, keyboard, tab, drawing, or similar events.
 - Designer controls must be wired by name in `Form1.Designer.cs`, for example `btnLoad.Click += btnLoad_Click;`.
@@ -119,7 +119,7 @@ This project is a C# WinForms OpenVINO workstation/workbench. It is not meant to
 
 The normal Workstation, Downloads, OVMS Pull, and local-server workflows should feel self-contained to the user. Runtime dependencies should be bundled deliberately when practical.
 
-OVMS `--pull` export is intentionally different: it depends on the user's installed OVMS executable, the OVMS bundled Python DLL folder, and a compatible global Python export stack. Do not pretend this path is fully standalone. The app should check that stack, explain mismatches plainly, and recommend exact repair commands before starting a non-GGUF pull.
+OVMS `--pull` export is intentionally different: it depends on the user's installed OVMS executable, the OVMS bundled Python DLL folder, and a compatible Python export stack. The stack check runs the configured `optimum-cli export openvino --help` instead of guessing its Python interpreter or enforcing versions from another machine. It reports command failures but does not guarantee model-specific export compatibility.
 
 ## Hardware and architecture assumptions
 
@@ -261,13 +261,13 @@ Although Hugging Face may label these models as image-text-to-text, the working 
 
 ### Current OVMS Pull behavior
 
-- OVMS defaults and presets are loaded from `ovms-settings.local.json` if present, otherwise `ovms-settings.json`. Only the shared settings are copied into build and publish output.
-- `WorkStationC#.csproj` no longer packages `Runtime\optimum-exporter`.
+- OVMS settings are loaded from `ovms-settings.local.json` if present, otherwise `ovms-settings.json`; any built-in model presets missing from a local file are merged in. Only the shared settings are copied into build and publish output.
+- `ModelStation.csproj` does not package `Runtime\optimum-exporter`.
 - OVMS Pull opens a real `cmd.exe` window and runs a generated `.cmd` script.
 - The generated script prepends the configured bundled Python directory so OVMS finds its Python 3.12 DLL.
-- For non-GGUF Hugging Face export pulls, the generated script also prepends the global Python `Scripts` folder and parent folder so OVMS finds the known-good `optimum-cli.exe` stack.
-- The OVMS Pull tab has a `Check Stack` button.
-- `Start Pull` runs the stack check before opening the conversion CMD window for non-GGUF exports.
+- For non-GGUF Hugging Face export pulls, the generated script also prepends the configured Python `Scripts` folder and parent folder so OVMS finds `optimum-cli.exe`.
+- The OVMS Pull tab has a `Check Stack` button that checks the OVMS runtime and runs `optimum-cli export openvino --help` using the same PATH as the pull.
+- `Start Pull` runs the stack check before opening the conversion CMD window.
 - `Source type` is a dropdown. `HF export` uses `--pipeline_type` and `--weight-format`. `GGUF` uses `--gguf_filename`.
 - GGUF direct pull does not use Optimum/Transformers export packages, so the app skips global `optimum-cli` checks for GGUF mode.
 - Future source workflows for `.onnx`, `.pt`, `.bin`, `.gguf`, TensorFlow SavedModel/`.pb`, and Paddle `.pdmodel`/`.pdiparams` belong in OVMS Pull or a separate import path.

@@ -18,6 +18,10 @@ workbench.cfg
 model-root.txt
 ovms-settings.local.json
 
+# Native runtimes are supplied by NuGet or downloaded on demand
+OpenVINO/win-x64/
+Runtime/ovms-windows.zip
+
 # Local OpenVINO source/reference checkout
 Extras/
 handoff/
@@ -32,4 +36,5 @@ Runtime/optimum-exporter-backup-*/
 *.cache
 
 # Search API keys (Brave, Serper). Never commit.
+WebSearchKey.txt
 SearchApiKeys.txt

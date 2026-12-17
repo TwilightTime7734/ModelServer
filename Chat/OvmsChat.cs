@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -78,11 +79,13 @@ internal sealed partial class OvmsChat
         return shortened.ToJsonString();
     }
 
-    public static async Task<string[]> ListModelsAsync(Uri address, CancellationToken cancellationToken)
+    public static async Task<string[]> ListModelsAsync(ChatEndpoint endpoint, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        using var response = await Http.GetAsync(new Uri(address, "/v3/models"), timeout.Token);
+        using var request = new HttpRequestMessage(HttpMethod.Get, endpoint.ModelsUri);
+        AddAuthorization(request, endpoint);
+        using var response = await Http.SendAsync(request, timeout.Token);
         response.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
         return json.RootElement.GetProperty("data").EnumerateArray()
@@ -100,19 +103,25 @@ internal sealed partial class OvmsChat
 
     // Sends one user message and streams the reply text to onText. When tools is not null the model may
     // call them; each call is reported through onTool, run here, and its result sent back to the model.
-    public async Task<string> SendAsync(Uri address, string model, string text, IReadOnlyList<string> imagePaths,
-        ChatTools? tools, Action<string> onText, Action<string> onTool, CancellationToken cancellationToken)
+    public async Task<string> SendAsync(ChatEndpoint endpoint, string model, string text, IReadOnlyList<string> imagePaths,
+        ChatTools? tools, Action<string> onText, Action<string> onTool, Action<string, string> onToolResult,
+        Action<double?> onSpeed, CancellationToken cancellationToken)
     {
         TrimToBudget();
         int historyCount = _messages.Count;
         _messages.Add(new JsonObject { ["role"] = "user", ["content"] = BuildContent(text, imagePaths) });
         try
         {
+            bool requireToolCall = tools?.RequiresToolCall(text) == true;
             for (int round = 0; ; round++)
             {
                 bool allowTools = tools is not null && round < MaxToolRounds;
-                var (reply, calls) = await StreamOnceAsync(address, model, allowTools ? tools : null, onText, cancellationToken);
+                bool requireThisRound = requireToolCall && round == 0;
+                onSpeed(null);
+                var (reply, calls) = await StreamOnceAsync(endpoint, model, allowTools ? tools : null, requireThisRound, onText, onSpeed, cancellationToken);
                 if (calls.Count == 0 && allowTools) calls = FindToolCallsInText(reply);
+                if (calls.Count == 0 && requireThisRound)
+                    throw new InvalidOperationException("The model did not call a tool, so no search, file, or command action was performed. Try again or use a tool-capable model.");
                 if (calls.Count == 0)
                 {
                     _messages.Add(new JsonObject { ["role"] = "assistant", ["content"] = reply });
@@ -138,6 +147,7 @@ internal sealed partial class OvmsChat
                     JsonObject arguments = ParseArguments(call.Arguments.ToString());
                     onTool(ChatTools.Describe(call.Name, arguments));
                     string result = await tools!.RunAsync(call.Name, arguments, cancellationToken);
+                    onToolResult(call.Name, result);
                     _messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = call.Id, ["name"] = call.Name, ["content"] = result });
                 }
             }
@@ -150,24 +160,27 @@ internal sealed partial class OvmsChat
         }
     }
 
-    private async Task<(string Reply, List<ToolCall> Calls)> StreamOnceAsync(Uri address, string model, ChatTools? tools,
-        Action<string> onText, CancellationToken cancellationToken)
+    private async Task<(string Reply, List<ToolCall> Calls)> StreamOnceAsync(ChatEndpoint endpoint, string model, ChatTools? tools,
+        bool requireToolCall, Action<string> onText, Action<double?> onSpeed, CancellationToken cancellationToken)
     {
         JsonArray messages = [];
         if (tools is not null) messages.Add(new JsonObject { ["role"] = "system", ["content"] = tools.Instructions() });
         foreach (var message in _messages) messages.Add(message!.DeepClone());
-        JsonObject body = new() { ["model"] = model, ["stream"] = true, ["messages"] = messages };
+        JsonObject body = new() { ["model"] = model, ["stream"] = true, ["messages"] = messages,
+            ["stream_options"] = new JsonObject { ["include_usage"] = true } };
         if (tools is not null)
         {
             body["tools"] = tools.Definitions();
-            body["tool_choice"] = "auto";
+            body["tool_choice"] = requireToolCall ? "required" : "auto";
         }
 
-        using HttpRequestMessage request = new(HttpMethod.Post, new Uri(address, "/v3/chat/completions"))
+        using HttpRequestMessage request = new(HttpMethod.Post, endpoint.ChatCompletionsUri)
         {
             Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
         };
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        AddAuthorization(request, endpoint);
+        var elapsed = Stopwatch.StartNew();
         using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -178,18 +191,23 @@ internal sealed partial class OvmsChat
         StringBuilder reply = new();
         StringBuilder reasoningText = new();
         int checkedReply = 0, checkedReasoning = 0;
+        int? completionTokens = null;
         SortedDictionary<int, ToolCall> calls = [];
-        bool thinking = false;
+        bool thinking = false, done = false;
         using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using StreamReader reader = new(stream);
         while (await reader.ReadLineAsync(cancellationToken) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
             string data = line[5..].Trim();
-            if (data == "[DONE]") break;
+            if (data == "[DONE]") { done = true; break; }
             using var chunk = JsonDocument.Parse(data);
             if (chunk.RootElement.TryGetProperty("error", out var streamError))
                 throw new InvalidOperationException($"The server reported an error: {streamError}");
+            if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
+                && usage.TryGetProperty("completion_tokens", out var tokenCount) && tokenCount.ValueKind == JsonValueKind.Number
+                && tokenCount.TryGetInt32(out int tokens) && tokens >= 0)
+                completionTokens = tokens;
             if (!chunk.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0) continue;
             if (!choices[0].TryGetProperty("delta", out var delta)) continue;
 
@@ -238,6 +256,8 @@ internal sealed partial class OvmsChat
                 if (RepeatDetector.IsRepeating(reply)) throw new RepeatingReplyException(thinking: false);
             }
         }
+        elapsed.Stop();
+        onSpeed(done && completionTokens is int count && elapsed.Elapsed.TotalSeconds > 0 ? count / elapsed.Elapsed.TotalSeconds : null);
         return (reply.ToString(), calls.Values.Where(call => call.Name.Length > 0).ToList());
     }
 
@@ -284,6 +304,12 @@ internal sealed partial class OvmsChat
 
     private static string ReadText(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : string.Empty;
+
+    private static void AddAuthorization(HttpRequestMessage request, ChatEndpoint endpoint)
+    {
+        if (!string.IsNullOrWhiteSpace(endpoint.ApiKey))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
+    }
 
     private static JsonNode BuildContent(string text, IReadOnlyList<string> imagePaths)
     {

@@ -8,6 +8,17 @@ internal static class OvmsPull
 
     internal const string OvmsSourceFormatGguf = "GGUF";
 
+    internal static (string Executable, string PythonFolder) ResolveOvmsPaths(string executable, string pythonFolder, string appDirectory)
+    {
+        string resolvedExecutable = string.IsNullOrWhiteSpace(executable)
+            ? Path.Combine(appDirectory, "ovms", "ovms.exe")
+            : ExpandPathText(executable);
+        string resolvedPython = string.IsNullOrWhiteSpace(pythonFolder)
+            ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(resolvedExecutable))!, "python")
+            : ExpandPathText(pythonFolder);
+        return (resolvedExecutable, resolvedPython);
+    }
+
     internal sealed class OvmsPullDefaults
     {
         public string OvmsExecutable { get; set; } = string.Empty;
@@ -80,10 +91,7 @@ internal static class OvmsPull
     internal sealed class OvmsStackCheckResult
     {
         public bool CanRunPull { get; set; } = true;
-        public bool HasWarnings { get; set; }
-        public string ExportPythonPath { get; set; } = string.Empty;
         public List<string> Lines { get; } = new();
-        public List<string> RepairCommands { get; } = new();
     }
 
     internal sealed class OvmsCommandResult
@@ -101,18 +109,57 @@ internal static class OvmsPull
     {
         string directory = GetProjectDirectory();
         string localPath = Path.Combine(directory, "ovms-settings.local.json");
-        string path = File.Exists(localPath) ? localPath : Path.Combine(directory, "ovms-settings.json");
-        return System.Text.Json.JsonSerializer.Deserialize<OvmsPullDefaults>(File.ReadAllText(path))
+        string defaultsPath = Path.Combine(directory, "ovms-settings.json");
+        string path = File.Exists(localPath) ? localPath : defaultsPath;
+        OvmsPullDefaults settings = System.Text.Json.JsonSerializer.Deserialize<OvmsPullDefaults>(File.ReadAllText(path))
             ?? throw new InvalidDataException("OVMS settings are empty.");
+
+        if (File.Exists(localPath))
+        {
+            OvmsPullDefaults defaults = System.Text.Json.JsonSerializer.Deserialize<OvmsPullDefaults>(File.ReadAllText(defaultsPath))
+                ?? throw new InvalidDataException("OVMS default settings are empty.");
+            MergeMissingPresets(settings, defaults);
+        }
+
+        return settings;
     }
 
-    internal static async Task<OvmsStackCheckResult> CheckOvmsPullVersionStackAsync(OvmsPullPlan plan)
+    internal static void MergeMissingPresets(OvmsPullDefaults settings, OvmsPullDefaults defaults)
     {
+        foreach (string sourceModel in defaults.SourceModels)
+        {
+            if (!settings.SourceModels.Contains(sourceModel, StringComparer.OrdinalIgnoreCase))
+            {
+                settings.SourceModels.Add(sourceModel);
+            }
+        }
+
+        foreach (OvmsPullCommandBlock preset in defaults.Commands)
+        {
+            if (!settings.Commands.Any(existing => existing.SourceModel.Equals(preset.SourceModel, StringComparison.OrdinalIgnoreCase)))
+            {
+                settings.Commands.Add(preset);
+            }
+        }
+    }
+
+    internal static void SaveSettings(OvmsPullDefaults settings)
+    {
+        string localPath = Path.Combine(GetProjectDirectory(), "ovms-settings.local.json");
+        string json = System.Text.Json.JsonSerializer.Serialize(settings, new System.Text.Json.JsonSerializerOptions
+        {
+            WriteIndented = true,
+        });
+        WriteTextAtomically(localPath, json + Environment.NewLine);
+    }
+
+    internal static async Task<OvmsStackCheckResult> CheckOvmsPullVersionStackAsync(
+        OvmsPullPlan plan,
+        Func<string, string, string, IEnumerable<string>, int, Task<OvmsCommandResult>>? runCommand = null)
+    {
+        runCommand ??= RunOvmsCommandAsync;
         OvmsStackCheckResult result = new();
         IReadOnlyList<string> pathEntries = BuildOvmsPathPrefixEntries(plan);
-        IReadOnlyList<OvmsVersionExpectation> expectations = LoadVersionExpectations();
-        Dictionary<string, OvmsVersionExpectation> expectationsByName = expectations
-            .ToDictionary(expectation => NormalizePythonPackageName(expectation.Name), StringComparer.OrdinalIgnoreCase);
 
         result.Lines.Add(string.Empty);
         result.Lines.Add("OVMS export stack check");
@@ -134,113 +181,55 @@ internal static class OvmsPull
         }
         else
         {
-            string pythonDll = Path.Combine(plan.PythonRuntimePath, "python312.dll");
-            if (File.Exists(pythonDll))
+            string? pythonDll = Directory.EnumerateFiles(plan.PythonRuntimePath, "python3*.dll")
+                .FirstOrDefault(path => System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(path), @"^python3\d+\.dll$", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+            if (pythonDll is not null)
             {
                 result.Lines.Add($"OK: OVMS Python DLL found: {pythonDll}");
             }
             else
             {
-                AddStackFailure(result, $"Expected OVMS Python DLL was not found: {pythonDll}");
+                AddStackFailure(result, $"A versioned Python 3 DLL was not found in: {plan.PythonRuntimePath}");
             }
         }
 
         if (File.Exists(plan.OvmsExecutable) && Directory.Exists(plan.PythonRuntimePath))
         {
-            OvmsCommandResult ovmsVersion = await RunOvmsCommandAsync(
+            OvmsCommandResult ovmsVersion = await runCommand(
                 plan.OvmsExecutable,
                 "--version",
                 Path.GetDirectoryName(plan.OvmsExecutable) ?? GetProjectDirectory(),
                 new[] { plan.PythonRuntimePath },
-                timeoutMilliseconds: 15000);
+                15000);
             AppendCommandCheckOutput(result, "ovms --version", ovmsVersion);
-
-            if (ovmsVersion.Succeeded
-                && expectationsByName.TryGetValue("openvino", out OvmsVersionExpectation? openvinoExpectation)
-                && !string.IsNullOrWhiteSpace(openvinoExpectation.ExpectedVersion)
-                && !CombineCommandOutput(ovmsVersion).Contains(openvinoExpectation.ExpectedVersion, StringComparison.OrdinalIgnoreCase))
-            {
-                AddStackWarning(result, $"OVMS version output did not include expected OpenVINO version {openvinoExpectation.ExpectedVersion}. Confirm your OVMS installation is compatible with the configured export stack.");
-            }
         }
 
         if (plan.IsGgufPull)
         {
             result.Lines.Add("Skipped: GGUF pull does not need global optimum-cli, Transformers, or Optimum Intel.");
-            FinishOvmsStackCheck(result, string.Empty, expectations);
-
+            FinishOvmsStackCheck(result);
             return result;
         }
 
         result.Lines.Add($"Export tools folder: {plan.ExportToolsPath}");
-        string? exportPython = FindOvmsExportPythonPath(pathEntries);
-        if (string.IsNullOrWhiteSpace(exportPython))
-        {
-            AddStackFailure(result, "Export Python was not found. The export tools folder should point at the global Python Scripts folder used by the successful conversion.");
-        }
-        else
-        {
-            result.ExportPythonPath = exportPython;
-            result.Lines.Add($"Export Python: {exportPython}");
-        }
-
         string? optimumCli = FindExecutableOnPath("optimum-cli.exe", pathEntries);
         if (string.IsNullOrWhiteSpace(optimumCli))
         {
-            AddStackFailure(result, "optimum-cli.exe was not found on the generated PATH.");
+            AddStackFailure(result, "optimum-cli.exe was not found on the generated PATH. Set the export tools folder to the folder containing the working optimum-cli.exe.");
         }
         else
         {
-            result.Lines.Add($"OK: optimum-cli.exe: {optimumCli}");
+            result.Lines.Add($"Optimum CLI: {optimumCli}");
+            OvmsCommandResult exportHelp = await runCommand(
+                optimumCli,
+                "export openvino --help",
+                Path.GetDirectoryName(plan.OvmsExecutable) ?? GetProjectDirectory(),
+                pathEntries,
+                60000);
+            AppendCommandCheckOutput(result, "optimum-cli export openvino --help", exportHelp);
         }
 
-        if (string.IsNullOrWhiteSpace(exportPython))
-        {
-            FinishOvmsStackCheck(result, exportPython ?? string.Empty, expectations);
-
-            return result;
-        }
-
-        OvmsCommandResult pythonVersion = await RunOvmsCommandAsync(
-            exportPython,
-            "--version",
-            Path.GetDirectoryName(exportPython) ?? GetProjectDirectory(),
-            pathEntries,
-            timeoutMilliseconds: 15000);
-        AppendCommandCheckOutput(result, "python --version", pythonVersion);
-
-        string actualPythonVersion = ParsePythonVersion(CombineCommandOutput(pythonVersion));
-        if (expectationsByName.TryGetValue("python", out OvmsVersionExpectation? pythonExpectation))
-        {
-            CompareVersion(result, pythonExpectation, actualPythonVersion);
-        }
-
-        OvmsCommandResult pipShow = await RunOvmsCommandAsync(
-            exportPython,
-            "-m pip show transformers optimum-intel optimum openvino openvino-genai huggingface-hub accelerate",
-            Path.GetDirectoryName(exportPython) ?? GetProjectDirectory(),
-            pathEntries,
-            timeoutMilliseconds: 30000);
-        AppendCommandCheckOutput(result, "python -m pip show ...", pipShow);
-
-        Dictionary<string, string> packageVersions = ParsePipShowVersions(CombineCommandOutput(pipShow));
-        foreach (OvmsVersionExpectation expectation in expectations.Where(expectation => !NormalizePythonPackageName(expectation.Name).Equals("python", StringComparison.OrdinalIgnoreCase)))
-        {
-            string normalizedName = NormalizePythonPackageName(expectation.Name);
-            packageVersions.TryGetValue(normalizedName, out string? actualVersion);
-            CompareVersion(result, expectation, actualVersion ?? string.Empty);
-        }
-
-        foreach (string observedPackage in new[] { "openvino-genai", "accelerate", "huggingface-hub" })
-        {
-            if (packageVersions.TryGetValue(observedPackage, out string? observedVersion))
-            {
-                result.Lines.Add($"Observed: {observedPackage} {observedVersion}");
-            }
-        }
-
-        FinishOvmsStackCheck(result, exportPython, expectations);
-
+        FinishOvmsStackCheck(result);
         return result;
     }
 
@@ -248,54 +237,6 @@ internal static class OvmsPull
     {
         result.CanRunPull = false;
         result.Lines.Add($"FAIL: {message}");
-    }
-
-    internal static void AddStackWarning(OvmsStackCheckResult result, string message)
-    {
-        result.HasWarnings = true;
-        result.Lines.Add($"WARN: {message}");
-    }
-
-    internal static void CompareVersion(OvmsStackCheckResult result, OvmsVersionExpectation expectation, string actualVersion)
-    {
-        string normalizedName = NormalizePythonPackageName(expectation.Name);
-        if (string.IsNullOrWhiteSpace(actualVersion))
-        {
-            if (expectation.Required)
-            {
-                AddStackFailure(result, $"{expectation.Name} is missing; expected {expectation.ExpectedVersion}.");
-            }
-            else
-            {
-                AddStackWarning(result, $"{expectation.Name} is not installed; expected/observed working version was {expectation.ExpectedVersion}.");
-            }
-
-            return;
-        }
-
-        if (!expectation.Strict || string.IsNullOrWhiteSpace(expectation.ExpectedVersion))
-        {
-            result.Lines.Add($"INFO: {expectation.Name} {actualVersion} installed.");
-            return;
-        }
-
-        if (actualVersion.Equals(expectation.ExpectedVersion, StringComparison.OrdinalIgnoreCase))
-        {
-            result.Lines.Add($"OK: {expectation.Name} {actualVersion}");
-            return;
-        }
-
-        string message = $"{expectation.Name} is {actualVersion}; expected {expectation.ExpectedVersion}.";
-        if (expectation.Required)
-        {
-            AddStackFailure(result, message);
-        }
-        else
-        {
-            AddStackWarning(result, message);
-        }
-
-        _ = normalizedName;
     }
 
     internal static void AppendCommandCheckOutput(OvmsStackCheckResult result, string label, OvmsCommandResult commandResult)
@@ -321,31 +262,25 @@ internal static class OvmsPull
             result.Lines.Add($"OK: {label}");
         }
 
-        foreach (string line in GetFirstNonEmptyCommandLines(commandResult, maxLines: 8))
+        string[] lines = SplitTextLines(CombineCommandOutput(commandResult))
+            .Select(line => line.Trim())
+            .Where(line => !string.IsNullOrWhiteSpace(line))
+            .ToArray();
+        foreach (string line in commandResult.Succeeded ? lines.Take(8) : lines.TakeLast(40))
         {
             result.Lines.Add($"  {line}");
         }
     }
 
-    internal static void FinishOvmsStackCheck(
-        OvmsStackCheckResult result,
-        string exportPythonPath,
-        IReadOnlyList<OvmsVersionExpectation> expectations)
+    internal static void FinishOvmsStackCheck(OvmsStackCheckResult result)
     {
         if (!result.CanRunPull)
         {
-            result.Lines.Add("Result: not ready for OVMS export. Fix the items above before starting a non-GGUF pull.");
-            foreach (string command in BuildOvmsStackRepairCommands(exportPythonPath, expectations))
-            {
-                result.RepairCommands.Add(command);
-            }
-
+            result.Lines.Add("Result: stack check failed. Fix the items above before starting the pull.");
             return;
         }
 
-        result.Lines.Add(result.HasWarnings
-            ? "Result: stack is usable, but review the warnings above."
-            : "Result: stack matches the known-good OVMS export setup.");
+        result.Lines.Add("Result: required commands started successfully. Model-specific export compatibility is checked during the pull.");
     }
 
     internal static IReadOnlyList<string> BuildOvmsPullArguments(
@@ -442,7 +377,6 @@ internal static class OvmsPull
         IReadOnlyList<string> pathEntries = BuildOvmsPathPrefixEntries(plan);
         string pathPrefix = string.Join(Path.PathSeparator, pathEntries);
         string commandLine = BuildBatchCommandLine(plan.OvmsExecutable, plan.Arguments);
-        string? exportPython = FindOvmsExportPythonPath(pathEntries);
 
         System.Text.StringBuilder builder = new();
         builder.AppendLine("@echo off");
@@ -464,18 +398,11 @@ internal static class OvmsPull
         }
 
         builder.AppendLine("echo.");
-        builder.AppendLine("echo PATH check:");
+        builder.AppendLine("echo PATH check: Python on PATH may differ from the Optimum launcher interpreter.");
         builder.AppendLine("where python.exe");
         if (!plan.IsGgufPull)
         {
             builder.AppendLine("where optimum-cli.exe");
-            if (!string.IsNullOrWhiteSpace(exportPython))
-            {
-                builder.AppendLine("echo.");
-                builder.AppendLine("echo Export package versions:");
-                builder.AppendLine($"{QuoteBatchArgument(exportPython)} --version");
-                builder.AppendLine($"{QuoteBatchArgument(exportPython)} -m pip show transformers optimum-intel optimum openvino openvino-genai huggingface-hub accelerate");
-            }
         }
 
         builder.AppendLine("echo.");
@@ -530,32 +457,6 @@ internal static class OvmsPull
             .ToArray();
     }
 
-    internal static string? FindOvmsExportPythonPath(IEnumerable<string> pathEntries)
-    {
-        foreach (string pathEntry in pathEntries)
-        {
-            string fullEntry = Path.GetFullPath(pathEntry);
-            string directPython = Path.Combine(fullEntry, "python.exe");
-            if (File.Exists(directPython))
-            {
-                return directPython;
-            }
-
-            if (Path.GetFileName(fullEntry.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
-                .Equals("Scripts", StringComparison.OrdinalIgnoreCase)
-                && Directory.GetParent(fullEntry) is DirectoryInfo parent)
-            {
-                string parentPython = Path.Combine(parent.FullName, "python.exe");
-                if (File.Exists(parentPython))
-                {
-                    return parentPython;
-                }
-            }
-        }
-
-        return null;
-    }
-
     internal static string? FindExecutableOnPath(string executableName, IEnumerable<string> pathEntries)
     {
         foreach (string pathEntry in pathEntries)
@@ -569,11 +470,6 @@ internal static class OvmsPull
         }
 
         return null;
-    }
-
-    internal static IReadOnlyList<OvmsVersionExpectation> LoadVersionExpectations()
-    {
-        return LoadSettings().Versions;
     }
 
     internal static async Task<OvmsCommandResult> RunOvmsCommandAsync(
@@ -658,104 +554,6 @@ internal static class OvmsPull
         return string.Join(
             Environment.NewLine,
             new[] { commandResult.StandardOutput, commandResult.StandardError }.Where(text => !string.IsNullOrWhiteSpace(text)));
-    }
-
-    internal static IEnumerable<string> GetFirstNonEmptyCommandLines(OvmsCommandResult commandResult, int maxLines)
-    {
-        return SplitTextLines(CombineCommandOutput(commandResult))
-            .Select(line => line.Trim())
-            .Where(line => !string.IsNullOrWhiteSpace(line))
-            .Take(maxLines);
-    }
-
-    internal static string ParsePythonVersion(string commandOutput)
-    {
-        foreach (string rawLine in SplitTextLines(commandOutput))
-        {
-            string line = rawLine.Trim();
-            if (line.StartsWith("Python ", StringComparison.OrdinalIgnoreCase))
-            {
-                return line["Python ".Length..].Trim();
-            }
-        }
-
-        return string.Empty;
-    }
-
-    internal static Dictionary<string, string> ParsePipShowVersions(string commandOutput)
-    {
-        Dictionary<string, string> versions = new(StringComparer.OrdinalIgnoreCase);
-        string currentName = string.Empty;
-        string currentVersion = string.Empty;
-
-        foreach (string rawLine in SplitTextLines(commandOutput))
-        {
-            string line = rawLine.Trim();
-            if (line.StartsWith("Name:", StringComparison.OrdinalIgnoreCase))
-            {
-                StoreCurrentPackage();
-                currentName = NormalizePythonPackageName(line["Name:".Length..].Trim());
-                currentVersion = string.Empty;
-                continue;
-            }
-
-            if (line.StartsWith("Version:", StringComparison.OrdinalIgnoreCase))
-            {
-                currentVersion = line["Version:".Length..].Trim();
-            }
-        }
-
-        StoreCurrentPackage();
-        return versions;
-
-        void StoreCurrentPackage()
-        {
-            if (!string.IsNullOrWhiteSpace(currentName) && !string.IsNullOrWhiteSpace(currentVersion))
-            {
-                versions[currentName] = currentVersion;
-            }
-        }
-    }
-
-    internal static string NormalizePythonPackageName(string name)
-    {
-        return name.Trim().Replace('_', '-').ToLowerInvariant();
-    }
-
-    internal static IReadOnlyList<string> BuildOvmsStackRepairCommands(
-        string exportPythonPath,
-        IReadOnlyList<OvmsVersionExpectation> expectations)
-    {
-        string python = string.IsNullOrWhiteSpace(exportPythonPath)
-            ? "python"
-            : QuoteCommandPromptArgument(exportPythonPath);
-        Dictionary<string, OvmsVersionExpectation> expectationsByName = expectations
-            .ToDictionary(expectation => NormalizePythonPackageName(expectation.Name), StringComparer.OrdinalIgnoreCase);
-        string[] pipPackageOrder =
-        {
-            "transformers",
-            "optimum",
-            "openvino",
-        };
-
-        List<string> packages = new();
-        foreach (string packageName in pipPackageOrder)
-        {
-            if (expectationsByName.TryGetValue(packageName, out OvmsVersionExpectation? expectation)
-                && !string.IsNullOrWhiteSpace(expectation.ExpectedVersion))
-            {
-                packages.Add(QuoteCommandPromptArgument($"{packageName}=={expectation.ExpectedVersion}"));
-            }
-        }
-
-        List<string> commands = new();
-        if (packages.Count > 0)
-        {
-            commands.Add($"{python} -m pip install --upgrade --force-reinstall {string.Join(" ", packages)}");
-        }
-
-        commands.Add($"{python} -m pip install --upgrade --force-reinstall --no-deps \"https://github.com/huggingface/optimum-intel/archive/refs/heads/main.zip\"");
-        return commands;
     }
 
     internal static IEnumerable<string> SplitPathList(string pathList)

@@ -106,10 +106,25 @@ internal static class AppFiles
 
     internal static void SaveModelRoot(string modelRoot)
     {
+        SaveWorkbenchValue("modelRoot", NormalizeModelRoot(modelRoot));
+    }
+
+    internal static string GetWorkbenchValue(string key)
+    {
+        string path = GetWorkbenchConfigPath();
+        if (!File.Exists(path)) return string.Empty;
+        return File.ReadLines(path)
+            .Select(line => line.Split('=', 2, StringSplitOptions.TrimEntries))
+            .Where(parts => parts.Length == 2 && parts[0].Equals(key, StringComparison.OrdinalIgnoreCase))
+            .Select(parts => parts[1]).LastOrDefault() ?? string.Empty;
+    }
+
+    internal static void SaveWorkbenchValue(string key, string value)
+    {
         string path = GetWorkbenchConfigPath();
         var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
-        lines.RemoveAll(line => line.Split('=', 2)[0].Trim().Equals("modelRoot", StringComparison.OrdinalIgnoreCase));
-        lines.Add($"modelRoot={NormalizeModelRoot(modelRoot)}");
+        lines.RemoveAll(line => line.Split('=', 2)[0].Trim().Equals(key, StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrWhiteSpace(value)) lines.Add($"{key}={value.Trim()}");
         WriteTextAtomically(path, string.Join(Environment.NewLine, lines) + Environment.NewLine);
     }
 
@@ -122,7 +137,7 @@ internal static class AppFiles
     internal static string GetProjectDirectory()
     {
         DirectoryInfo? directory = new(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "WorkStationC#.csproj")))
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "ModelStation.csproj")))
         {
             directory = directory.Parent;
         }
@@ -143,7 +158,9 @@ internal static class AppFiles
         if (!urlText.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
             && !urlText.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
-            urlText = $"https://{urlText.TrimStart('/')}";
+            urlText = urlText.StartsWith("huggingface.co/", StringComparison.OrdinalIgnoreCase)
+                ? $"https://{urlText}"
+                : $"https://huggingface.co/{urlText.TrimStart('/')}";
         }
 
         if (!Uri.TryCreate(urlText, UriKind.Absolute, out Uri? parsed)
@@ -152,6 +169,16 @@ internal static class AppFiles
         {
             error = "enter a normal web address, like https://huggingface.co/Qwen/Qwen3-Coder-Next-FP8/tree/main.";
             return false;
+        }
+
+        if (parsed.Host.Equals("huggingface", StringComparison.OrdinalIgnoreCase))
+        {
+            urlText = $"https://huggingface.co{parsed.AbsolutePath}";
+            if (!Uri.TryCreate(urlText, UriKind.Absolute, out parsed))
+            {
+                error = "enter a normal Hugging Face model address.";
+                return false;
+            }
         }
 
         uri = parsed;

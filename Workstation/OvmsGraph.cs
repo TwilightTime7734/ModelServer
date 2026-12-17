@@ -39,31 +39,41 @@ internal static partial class OvmsGraph
     private static partial Regex PluginConfigSetting();
 
     // A cache_size of 0 lets the model's working memory (KV cache) grow without limit until it spills into
-    // system memory, which makes every reply crawl. Write a fixed size, and u8 precision to halve its cost.
-    // Returns a description of what changed, or null when the graph has nothing to set.
-    internal static string? SetMemory(string modelPath, int cacheGigabytes, bool reducedPrecision)
+    // system memory, which makes every reply crawl. Write a fixed size and optionally override the precision.
+    // Returns a description of what changed, or null when command-line settings should be used.
+    internal static string? SetMemory(string modelPath, int cacheGigabytes, string? precision)
     {
         string path = GraphPath(modelPath);
         if (!File.Exists(path)) return null;
         string original = File.ReadAllText(path);
         if (!CacheSizeSetting().IsMatch(original)) return null; // Not a text-generation graph.
+        MatchCollection pluginConfigs = PluginConfigSetting().Matches(original);
+        if (pluginConfigs.Count == 0) return null;
         List<string> changes = [];
         string text = CacheSizeSetting().Replace(original, match =>
         {
             if (match.Groups[2].Value != cacheGigabytes.ToString()) changes.Add($"cache_size {match.Groups[2].Value} -> {cacheGigabytes}");
             return match.Groups[1].Value + cacheGigabytes;
         });
-        if (reducedPrecision)
+        text = PluginConfigSetting().Replace(text, match =>
         {
-            text = PluginConfigSetting().Replace(text, match =>
+            var config = System.Text.Json.Nodes.JsonNode.Parse(match.Groups[2].Value) as System.Text.Json.Nodes.JsonObject ?? [];
+            if (precision is null)
             {
-                var config = System.Text.Json.Nodes.JsonNode.Parse(match.Groups[2].Value) as System.Text.Json.Nodes.JsonObject ?? [];
-                if (config["KV_CACHE_PRECISION"]?.ToString() == "u8") return match.Value;
-                config["KV_CACHE_PRECISION"] = "u8";
-                changes.Add("KV_CACHE_PRECISION u8");
-                return match.Groups[1].Value + config.ToJsonString() + match.Groups[3].Value;
-            });
-        }
+                if (!config.Remove("KV_CACHE_PRECISION")) return match.Value;
+                changes.Add("KV_CACHE_PRECISION override removed (Auto)");
+            }
+            else if (config["KV_CACHE_PRECISION"]?.ToString() != precision)
+            {
+                config["KV_CACHE_PRECISION"] = precision;
+                changes.Add($"KV_CACHE_PRECISION {precision}");
+            }
+            else
+            {
+                return match.Value;
+            }
+            return match.Groups[1].Value + config.ToJsonString() + match.Groups[3].Value;
+        });
         if (text != original) WriteTextAtomically(path, text);
         return changes.Count == 0 ? string.Empty : string.Join(", ", changes);
     }

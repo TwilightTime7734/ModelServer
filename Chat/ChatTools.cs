@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace WorkStationC_;
 
@@ -13,15 +14,34 @@ internal sealed class ChatTools(WebTools web, FileTools files, CommandTool comma
         return tools;
     }
 
+    public bool RequiresToolCall(string prompt)
+    {
+        bool fileOrCommandAvailable = files.Root is not null;
+        bool fileRequest = fileOrCommandAvailable
+            && HasAny(prompt, "file", "files", "folder", "directory", "path")
+            && HasAny(prompt, "list", "show", "read", "open", "inspect", "check", "look at", "what is in", "what's in", "write", "edit", "create", "delete");
+        bool commandRequest = fileOrCommandAvailable
+            && HasAny(prompt, "run_command", "system call", "terminal", "powershell", "cmd", "shell command", "run a command", "execute command", "compile", "build the project", "build this project", "run tests", "run test");
+        bool searchRequest = web.CanSearch
+            && HasAny(prompt, "search the web", "web search", "look up online", "find online", "search online", "current weather", "latest weather", "weather", "news", "stock price", "current price", "latest price", "today's news", "today's weather");
+        return fileRequest || commandRequest || searchRequest;
+    }
+
+    private static bool HasAny(string text, params string[] terms) =>
+        terms.Any(term => Regex.IsMatch(text, $@"(?<![\p{{L}}\p{{N}}_]){Regex.Escape(term)}(?![\p{{L}}\p{{N}}_])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+
     public string Instructions()
     {
-        string text = $"Today's date is {DateTime.Now:dddd, MMMM d, yyyy}. The computer runs Windows. You can use tools. " +
+        string text = $"Today's date is {DateTime.Now:dddd, MMMM d, yyyy}. The computer runs Windows. When the user's request needs an available tool, call it before answering; never claim an action was done without a tool result. " +
             (web.CanSearch ? "web_search finds current information on the web and " : string.Empty) +
             "read_web_page reads a web page; use them when a question needs current, local, or specific facts you are not sure of, " +
             "then answer plainly and list the links you relied on.";
         if (files.Root is not null)
             text += $" The user's working folder is {files.Root}. list_files, read_file, and write_file work there freely; " +
-                "use paths relative to it. Paths outside it need the user's permission, so avoid them unless asked. " +
+                "use paths relative to it. When the user asks to list, inspect, read, or change files, call the appropriate file tool before answering; " +
+                "for a listing without a named subfolder, use path \".\". Never say you listed, read, or changed files until the tool returned a result; " +
+                "after it returns, present or accurately summarize that result and never invent file contents. " +
+                "Paths outside the working folder need the user's permission, so avoid them unless asked. " +
                 $"{CommandTool.Name} runs a Windows command (cmd or powershell) in the working folder and returns its output; " +
                 "the user may be asked to approve each command, so explain briefly why you need it.";
         else
