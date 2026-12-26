@@ -299,6 +299,7 @@ internal static class ModelFiles
         return files
             .Where(path => GetModelFileKind(path) == kind)
             .Where(path => kind != ModelFileKind.OpenVinoIr || !IsOpenVinoSupportXml(path))
+            .Where(path => kind != ModelFileKind.Gguf || GgufFile.IsMainModelName(path))
             .OrderBy(path => Path.GetFileName(path).Equals("openvino_model.xml", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .ThenBy(path => Path.GetFileName(path).Equals("openvino_language_model.xml", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .ThenBy(path => path.Length)

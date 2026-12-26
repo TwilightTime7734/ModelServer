@@ -15,6 +15,8 @@
     <Compile Remove="Extras\**\*.cs" />
     <Compile Remove="Checks\**" />
     <Compile Remove="_buildcheck\**\*.cs" />
+    <Compile Remove="OptimumLauncher\**\*.cs" />
+    <Compile Remove="Runtime\optimum-exporter\**\*.cs" />
     <EmbeddedResource Remove="Extras\**\*" />
     <EmbeddedResource Remove="Checks\**" />
     <EmbeddedResource Remove="_buildcheck\**\*" />
@@ -26,6 +28,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <InternalsVisibleTo Include="WorkstationChecks" />
+    <None Include="OptimumLauncher\OptimumLauncher.csproj" />
     <PackageReference Include="OpenVINO.runtime.win" Version="2026.3.0" />
     <PackageReference Include="JYPPX.OpenVINO.GenAI.runtime.win" Version="2026.3.0" />
   </ItemGroup>
@@ -48,6 +51,11 @@
     <None Update="ovms-settings.local.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />
     <None Update="WebSearchKey.txt" Condition="Exists('WebSearchKey.txt')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
     <None Update="SearchApiKeys.txt" Condition="Exists('SearchApiKeys.txt')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+    <Content Include="Runtime\optimum-exporter\**\*" Link="optimum-exporter\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <Target Name="RequireOptimumBundleForPublish" BeforeTargets="PrepareForPublish" Condition="!Exists('Runtime\optimum-exporter\Scripts\optimum-cli.exe')">
+    <Error Text="The Optimum exporter bundle is missing. Run OptimumLauncher\Build-Bundle.ps1 before publishing." />
+  </Target>
 
 </Project>

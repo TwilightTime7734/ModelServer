@@ -17,6 +17,7 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
     private readonly IPAddress?[] _serverBindAddresses = new IPAddress?[Ports.Length];
     private readonly string?[] _modelPaths = new string?[Ports.Length];
     private readonly string?[] _modelDetails = new string?[Ports.Length];
+    private readonly bool[] _imageModels = new bool[Ports.Length];
     public int SelectedSlot { get; private set; }
 
     public void SelectSlot(int slotIndex)
@@ -33,7 +34,11 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
     // OVMS splits one model across several GPUs with HETERO, not MULTI.
     public string Target => target.Text == "MULTI" ? multiTarget.Text.Replace("MULTI:", "HETERO:", StringComparison.OrdinalIgnoreCase) : target.Text;
 
-    public Uri Address => AddressFor(SelectedSlot);
+    public Uri Address => ClientAddress(AddressFor(SelectedSlot));
+
+    internal static Uri ClientAddress(Uri address) => address.Host == IPAddress.Any.ToString()
+        ? new UriBuilder(address) { Host = IPAddress.Loopback.ToString() }.Uri
+        : address;
 
     private Uri AddressFor(int slotIndex)
     {
@@ -62,8 +67,17 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
             int slot = i;
             models[i].Text = GetWorkbenchValue(i == 0 ? "selectedModel" : $"selectedModel{Ports[i]}");
             slotAddresses[i].Text = FirstText(GetWorkbenchValue($"workstationAddress{Ports[i]}"), $"http://localhost:{Ports[i]}");
-            slotAddresses[i].Leave += (_, _) => SaveAddress(slot);
-            slotAddresses[i].TextChanged += (_, _) => { if (SelectedSlot == slot) ShowStatus(); };
+            slotAddresses[i].Leave += (_, _) =>
+            {
+                SaveAddress(slot);
+                if (SelectedSlot == slot) ShowStatus();
+            };
+            slotAddresses[i].TextChanged += (_, _) =>
+            {
+                if (SelectedSlot != slot) return;
+                status.Text = "Address changed; use Connect to check the server.";
+                details.Text = "Server status will be updated after editing the address.";
+            };
             models[i].Leave += (_, _) => SaveModelSelection(slot);
             models[i].KeyDown += (_, e) =>
             {
@@ -105,7 +119,7 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
     private ulong? UpdateModelSize(int slot)
     {
         string modelPath = models[slot].Text.Trim();
-        if (!Directory.Exists(modelPath))
+        if (!Directory.Exists(modelPath) && !(File.Exists(modelPath) && GgufFile.IsGguf(modelPath)))
         {
             slotSizes[slot].Text = "—";
             return null;
@@ -141,16 +155,16 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
         SaveRoot();
     }
 
-    // Shows the OpenVINO model folders (names ending in -ov) inside the main model folder.
+    // Shows the OpenVINO model folders (names ending in -ov) and .gguf files inside the main model folder.
     public void BrowseModel(int slotIndex)
     {
         TextBox model = models[slotIndex];
         string modelRoot = root.Text.Trim();
         if (!Directory.Exists(modelRoot)) throw new DirectoryNotFoundException($"The main model folder does not exist: {modelRoot}");
-        string[] names = FindModelFolders(modelRoot);
+        string[] names = FindModels(modelRoot);
         if (names.Length == 0)
         {
-            output($"No model folders ending in -ov, and no models pulled with OVMS Pull, were found in {modelRoot}.");
+            output($"No model folders ending in -ov, .gguf files, or models pulled with OVMS Pull were found in {modelRoot}.");
             return;
         }
         string selectedPath = Path.TrimEndingDirectorySeparator(model.Text.Trim());
@@ -164,12 +178,20 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
         output($"Selected {picker.SelectedModel} for port {Ports[slotIndex]}: about {FormatBytes(bytes)} of model weights to load.");
     }
 
-    // Model folders for the Select list, relative to the main model folder: folders ending in -ov directly inside it,
-    // and models pulled by OVMS Pull, which land one or two levels down (for example Qwen\Qwen3.6-27B) with a graph.pbtxt.
-    internal static string[] FindModelFolders(string modelRoot)
+    // Models for the Select list, relative to the main model folder: folders ending in -ov directly inside it,
+    // models pulled by OVMS Pull, which land one or two levels down (for example Qwen\Qwen3.6-27B) with a graph.pbtxt,
+    // and .gguf files up to three levels down. A folder holding .gguf files is listed by file, because it can hold several.
+    internal static string[] FindModels(string modelRoot)
     {
         var options = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
         List<string> found = [];
+        bool AddGgufFiles(string folder)
+        {
+            string[] files = Directory.EnumerateFiles(folder, "*.gguf", options).Where(GgufFile.IsMainModelName).ToArray();
+            found.AddRange(files.Select(file => Path.GetRelativePath(modelRoot, file)));
+            return files.Length > 0;
+        }
+        AddGgufFiles(modelRoot);
         foreach (string top in Directory.EnumerateDirectories(modelRoot, "*", options))
         {
             if (top.EndsWith("-ov", StringComparison.OrdinalIgnoreCase))
@@ -177,11 +199,12 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
                 found.Add(Path.GetFileName(top));
                 continue;
             }
+            AddGgufFiles(top);
             foreach (string second in Directory.EnumerateDirectories(top, "*", options))
             {
-                if (File.Exists(Path.Combine(second, "graph.pbtxt"))) { found.Add(Path.GetRelativePath(modelRoot, second)); continue; }
+                if (!AddGgufFiles(second) && File.Exists(Path.Combine(second, "graph.pbtxt"))) { found.Add(Path.GetRelativePath(modelRoot, second)); continue; }
                 foreach (string third in Directory.EnumerateDirectories(second, "*", options))
-                    if (File.Exists(Path.Combine(third, "graph.pbtxt"))) found.Add(Path.GetRelativePath(modelRoot, third));
+                    if (!AddGgufFiles(third) && File.Exists(Path.Combine(third, "graph.pbtxt"))) found.Add(Path.GetRelativePath(modelRoot, third));
             }
         }
         return found.Order(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -204,6 +227,14 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
         return found ?? runtimeFolder;
     }
 
+    internal static void CheckModelServerCompatibility(string modelFolder)
+    {
+        if (File.Exists(Path.Combine(modelFolder, "flux3_ov.json"))
+            && !File.Exists(Path.Combine(modelFolder, "model_index.json"))
+            && !File.Exists(Path.Combine(modelFolder, "graph.pbtxt")))
+            throw new InvalidOperationException("This FLUX.3 model uses the FastSDCPU-specific image pipeline, which ModelStation's OVMS loader cannot run. Use FastSD CPU in OpenVINO mode with this model instead: https://github.com/rupeshs/fastsdcpu");
+    }
+
     // A model larger than the GPU's memory spills into system memory: very slow, then out of memory.
     // Ask before loading one that cannot fit; warn when little room is left for the conversation's working memory.
     private const ulong WorkingMemoryBytes = 4UL << 30;
@@ -211,7 +242,7 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
     private void CheckModelFits(string modelPath)
     {
         if (!_gpus.TryGetValue(Target, out var gpu) || gpu.MemoryBytes == 0) return;
-        ulong weights = GetWeightBytes(modelPath);
+        ulong weights = GetWeightMemory(modelPath);
         if (weights > gpu.MemoryBytes)
         {
             var answer = MessageBox.Show(root.FindForm(),
@@ -269,7 +300,7 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
             output("The model's KV-cache size cannot be estimated from config.json; using the maximum KV cache that fits the GPU.");
         if (selectedPrecision.Bits is null)
             output("KV precision is Auto: OpenVINO will choose the precision. Memory estimates conservatively assume f16.");
-        ulong weightBytes = GetWeightBytes(modelPath);
+        ulong weightBytes = GetWeightMemory(modelPath);
         int minimumCacheGigabytes = selectedSize.Tokens is null ? ModelMemory.NativeMaxCacheGigabytes : 1;
         int cacheGigabytes = requestedTokens is int contextTokens && bytesPerToken is long tokenBytes
             ? ModelMemory.CacheGigabytesForContext(gpu.MemoryBytes, weightBytes, tokenBytes, contextTokens, minimumCacheGigabytes)
@@ -302,9 +333,21 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
         return arguments;
     }
 
-    // Approximate load size: the OpenVINO weight files (.bin), plus any GGUF file.
-    internal static ulong GetWeightBytes(string folder) => Directory
-        .EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+    // A .gguf file that is only part of a model gives a confusing OVMS error, so explain it first.
+    private static void CheckGgufFile(string path)
+    {
+        if (GgufFile.TryRead(path) is { IsCompanion: true })
+            throw new InvalidOperationException($"{Path.GetFileName(path)} is a companion file (such as a vision projector), not a model. Select the main .gguf file.");
+        if (!GgufFile.IsMainModelName(path))
+            throw new InvalidOperationException($"{Path.GetFileName(path)} is not the main model file. For a split model, select the part ending in -00001-of-....gguf.");
+    }
+
+    private static ulong GetWeightMemory(string modelPath) =>
+        GgufFile.IsGguf(modelPath) ? GgufFile.GetMemoryBytes(modelPath) : GetWeightBytes(modelPath);
+
+    // Approximate load size: the .gguf file, or for a folder the OpenVINO weight files (.bin) plus any GGUF file.
+    internal static ulong GetWeightBytes(string modelPath) => File.Exists(modelPath) ? GgufFile.GetSize(modelPath) : Directory
+        .EnumerateFiles(modelPath, "*", SearchOption.AllDirectories)
         .Where(file => Path.GetExtension(file).ToLowerInvariant() is ".bin" or ".gguf")
         .Aggregate(0UL, (total, file) => total + (ulong)new FileInfo(file).Length);
 
@@ -371,7 +414,8 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
             throw new InvalidOperationException($"Port {selectedAddress.Port} or gRPC port {grpcPort} is already in use on {bindAddress}.");
         TextBox model = models[slotIndex];
         if (string.IsNullOrWhiteSpace(Target)) throw new InvalidOperationException("Choose a model target first. Press Check Workstation to find devices.");
-        if (string.IsNullOrWhiteSpace(model.Text)) throw new InvalidOperationException("Select a model folder first.");
+        if (string.IsNullOrWhiteSpace(model.Text)) throw new InvalidOperationException("Select a model first.");
+        CheckModelServerCompatibility(model.Text.Trim());
         var source = ModelSession.Resolve(model.Text.Trim(), Target);
         var capabilities = ClassifyModelRunPath(source.SelectedFolder, source.RuntimePath, source.Kind);
         string task = capabilities.RunPath switch
@@ -381,20 +425,27 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
             ModelRunPath.TextEmbedding => "embeddings",
             _ => throw new InvalidOperationException($"OVMS cannot serve this kind of model from here ({DescribeModelRunPath(capabilities.RunPath)})."),
         };
-        string modelPath = FindOvmsModelFolder(source.SelectedFolder, source.RuntimePath);
-        string modelName = Path.GetFileName(Path.TrimEndingDirectorySeparator(source.SelectedFolder)).ToLowerInvariant();
+        // A GGUF model is loaded from the .gguf file itself; every other kind from its folder.
+        bool isGguf = source.Kind == ModelFileKind.Gguf;
+        if (isGguf) CheckGgufFile(source.RuntimePath);
+        string modelPath = isGguf ? source.RuntimePath : FindOvmsModelFolder(source.SelectedFolder, source.RuntimePath);
+        string modelName = (File.Exists(model.Text.Trim())
+            ? Path.GetFileNameWithoutExtension(source.RuntimePath)
+            : Path.GetFileName(Path.TrimEndingDirectorySeparator(source.SelectedFolder))).ToLowerInvariant();
         string fullModelPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(modelPath));
         if (_servers.Select((server, index) => (server, index)).Any(slot => slot.server.IsRunning &&
             string.Equals(_modelPaths[slot.index], fullModelPath, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("This model is already running. Unload it before loading it again.");
         Uri serverAddress = new UriBuilder(Uri.UriSchemeHttp, bindAddress.ToString(), selectedAddress.Port).Uri;
-        if (task == "text_generation" && source.Kind != ModelFileKind.Gguf) CheckTokenizerFiles(modelPath);
+        if (task == "text_generation" && !isGguf) CheckTokenizerFiles(modelPath);
         CheckModelFits(modelPath);
         if (_servers.Any(running => running.IsRunning))
             output("Other models are running. Their memory use is not included in the model fit estimate; ensure enough shared hardware memory is available.");
         var replaced = OvmsGraph.SetDevice(modelPath, Target);
         if (replaced.Count > 0)
             output($"Updated {OvmsGraph.GraphPath(modelPath)}: device {string.Join(", ", replaced)} changed to {Target}.");
+        if (bindAddress.Equals(IPAddress.Any))
+            output("OVMS will listen on all IPv4 interfaces. Other devices may access it; restrict access with your firewall.");
         output($"Loading {modelName} on {Target} with OVMS at {serverAddress}...");
         status.Text = $"Loading {modelName} on port {serverAddress.Port}...";
         try
@@ -402,14 +453,24 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
             IReadOnlyList<string> extra = task == "text_generation"
                 ? [.. OvmsServer.ChatParserArguments(modelPath, modelName), .. SetWorkingMemory(modelPath, server)]
                 : [];
-            await server.StartAsync(ovmsExecutable.Text, ovmsPython.Text, modelPath, modelName, task, Target, serverAddress, extra, cancellationToken);
+            try { await server.StartAsync(ovmsExecutable.Text, ovmsPython.Text, modelPath, modelName, task, Target, serverAddress, extra, cancellationToken); }
+            catch (InvalidOperationException) when (isGguf)
+            {
+                output("GGUF support in OVMS is a preview: it depends on the model's architecture, its quantization, and the device. " +
+                    "Use OVMS 2026.5.1 or newer; if the Setting tab names an older ovms.exe, select a newer one or clear it to use the automatic install. " +
+                    "Another quantization of the same model, or an OpenVINO version of it, may work.");
+                throw;
+            }
             _serverPorts[slotIndex] = selectedAddress.Port;
             _serverBindAddresses[slotIndex] = bindAddress;
             _modelPaths[slotIndex] = fullModelPath;
+            _imageModels[slotIndex] = task == "image_generation";
             _modelDetails[slotIndex] = $"Loaded: {modelName} on {server.Device}. {DescribeModelRunPath(capabilities.RunPath)}. OVMS task: {task}.";
         }
         finally { ShowStatus(); }
-        output($"{modelName} is ready at {serverAddress}v3. Use the Chat tab to talk to it.");
+        output(task == "image_generation"
+            ? $"{modelName} is ready at {ClientAddress(serverAddress)}v3. Use image generation mode on the Chat tab."
+            : $"{modelName} is ready at {ClientAddress(serverAddress)}v3. Use the Chat tab to talk to it.");
     }
 
     private static bool PortAvailable(IPAddress address, int port)
@@ -421,12 +482,12 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
     }
 
     private static IPAddress RequireLocalAddress(Uri uri) => FindLocalAddress(uri)
-        ?? throw new InvalidOperationException("To load a model here, enter localhost or an IP address assigned to this workstation. Use Connect for a server on another machine.");
+        ?? throw new InvalidOperationException("To load a model here, enter localhost, 0.0.0.0, or an IP address assigned to this workstation. Use Connect for a server on another machine.");
 
     private static IPAddress? FindLocalAddress(Uri uri)
     {
         if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return IPAddress.Loopback;
-        if (IPAddress.TryParse(uri.Host, out IPAddress? parsed) && IPAddress.IsLoopback(parsed)) return parsed;
+        if (IPAddress.TryParse(uri.Host, out IPAddress? parsed) && (parsed.Equals(IPAddress.Any) || IPAddress.IsLoopback(parsed))) return parsed;
         IPAddress[] localAddresses = NetworkInterface.GetAllNetworkInterfaces()
             .Where(network => network.OperationalStatus == OperationalStatus.Up)
             .SelectMany(network => network.GetIPProperties().UnicastAddresses)
@@ -448,13 +509,22 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
 
     private OvmsServer? ServerAt(Uri uri)
     {
-        IPAddress? address = FindLocalAddress(uri);
-        if (address is null) return null;
         int index = Array.FindIndex(_serverPorts, port => port == uri.Port);
-        return index >= 0 && _serverBindAddresses[index]?.Equals(address) == true && _servers[index].IsRunning ? _servers[index] : null;
+        if (index < 0 || !_servers[index].IsRunning) return null;
+        IPAddress? address = FindLocalAddress(uri);
+        IPAddress? bindAddress = _serverBindAddresses[index];
+        return address is not null && (bindAddress?.Equals(address) == true ||
+            bindAddress?.Equals(IPAddress.Any) == true && address.AddressFamily == AddressFamily.InterNetwork) ? _servers[index] : null;
     }
 
     public int? ContextTokensFor(Uri address) => ServerAt(address)?.ContextTokens;
+
+    public bool IsImageModel(Uri address, string modelName)
+    {
+        OvmsServer? server = ServerAt(address);
+        int index = server is null ? -1 : Array.IndexOf(_servers, server);
+        return index >= 0 && _imageModels[index] && server!.ModelName.Equals(modelName, StringComparison.OrdinalIgnoreCase);
+    }
 
     public Uri[] GetChatAddresses()
     {
@@ -462,7 +532,7 @@ internal sealed class WorkstationTab(TextBox root, TextBox[] models, TextBox[] s
         for (int i = 0; i < _servers.Length; i++)
         {
             if (!_servers[i].IsRunning || _serverPorts[i] is not int port || _serverBindAddresses[i] is not IPAddress bindAddress) continue;
-            addresses.Add(new UriBuilder(Uri.UriSchemeHttp, bindAddress.ToString(), port).Uri);
+            addresses.Add(ClientAddress(new UriBuilder(Uri.UriSchemeHttp, bindAddress.ToString(), port).Uri));
         }
         return addresses.ToArray();
     }

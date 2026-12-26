@@ -25,6 +25,7 @@
 | `OVMS_Pull/OvmsPull.cs` | OVMS settings, command scripts, and dependency checks. |
 | `Models/ModelTypes.cs` | Model enums. |
 | `Models/ModelFiles.cs` | Find model files and classify the loading path. |
+| `Models/GgufFile.cs` | Read a GGUF file's header and recognize split and companion files. |
 | `Common/AppFiles.cs` | Configuration and model/download paths. |
 | `LocalServer/ModelMetadata.cs` | Describe the loaded model for the API. |
 | `LocalModelApiServer.cs` | Old in-app HTTP server. Not used by the UI; OVMS serves the model now. |
@@ -59,6 +60,18 @@ To also check a real text model and HTTP chat, replace the example model path an
 
 ```powershell
 dotnet run --project 'Checks/WorkstationChecks.csproj' -- '<model-directory>' 'GPU.0'
+```
+
+To download and install the real OVMS release into a folder of your choice:
+
+```powershell
+dotnet run --project 'Checks/WorkstationChecks.csproj' -- --ovms-install-live '<folder>'
+```
+
+To load a real GGUF file through the Workstation tab with a real OVMS and ask it a question:
+
+```powershell
+dotnet run --project 'Checks/WorkstationChecks.csproj' -- --gguf-live '<file.gguf>' 'GPU.0' '<path>\ovms.exe'
 ```
 
 ## Behavior

@@ -14,6 +14,7 @@ internal sealed class ChatEndpoint
     public string? ApiKey { get; }
     public Uri ModelsUri => new(Address, $"{ApiVersion}/models");
     public Uri ChatCompletionsUri => new(Address, $"{ApiVersion}/chat/completions");
+    public Uri ImageGenerationsUri => new(Address, $"{ApiVersion}/images/generations");
 
     public static ChatEndpoint OpenVino(Uri address) => new(Origin(address), "v3", null);
 

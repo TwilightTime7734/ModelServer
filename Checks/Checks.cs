@@ -36,6 +36,20 @@ internal static class Checks
                 {
                     CheckPhiEndTokens();
                 }
+                else if (args.SequenceEqual(new[] { "--gguf-only" }))
+                {
+                    CheckGgufFiles();
+                }
+                else if (args.Length == 2 && args[0] == "--ovms-install-live")
+                {
+                    // Downloads the real OVMS release into the given folder.
+                    await OvmsInstaller.InstallReleaseAsync(args[1], Console.WriteLine, CancellationToken.None);
+                    Check(File.Exists(Path.Combine(args[1], "ovms", "ovms.exe")), "The OVMS release downloads, verifies, and installs");
+                }
+                else if (args.Length == 4 && args[0] == "--gguf-live")
+                {
+                    await CheckGgufLoadAsync(args[1], args[2], args[3]);
+                }
                 else if (args.SequenceEqual(new[] { "--ovms-slots-only" }))
                 {
                     await CheckOvmsSlotsAsync();
@@ -47,6 +61,10 @@ internal static class Checks
                 else if (args.SequenceEqual(new[] { "--tool-calling-only" }))
                 {
                     await ToolCallingChecks.RunAsync();
+                }
+                else if (args.SequenceEqual(new[] { "--image-generation-only" }))
+                {
+                    await CheckImageGenerationAsync();
                 }
                 else
                 {
@@ -80,7 +98,8 @@ internal static class Checks
         int port = int.Parse(Value("--rest_port"));
         string bindAddress = Value("--rest_bind_address");
         using HttpListener listener = new();
-        listener.Prefixes.Add(new UriBuilder(Uri.UriSchemeHttp, bindAddress, port).Uri.ToString());
+        string listenerAddress = bindAddress == "0.0.0.0" ? "127.0.0.1" : bindAddress;
+        listener.Prefixes.Add(new UriBuilder(Uri.UriSchemeHttp, listenerAddress, port).Uri.ToString());
         listener.Start();
         while (true)
         {
@@ -95,6 +114,161 @@ internal static class Checks
             request.Response.ContentType = "application/json";
             await request.Response.OutputStream.WriteAsync(data);
             request.Response.Close();
+        }
+    }
+
+    // Writes a GGUF file holding only a header. A value is text, a whole number, or a list of numbers or text.
+    private static void WriteGguf(string path, params (string Key, object Value)[] values)
+    {
+        using BinaryWriter writer = new(File.Create(path));
+        void Text(string text)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            writer.Write((ulong)bytes.Length);
+            writer.Write(bytes);
+        }
+        writer.Write("GGUF"u8);
+        writer.Write(3u);
+        writer.Write(0UL);
+        writer.Write((ulong)values.Length);
+        foreach (var (key, value) in values)
+        {
+            Text(key);
+            if (value is string text) { writer.Write(8u); Text(text); }
+            else if (value is int number) { writer.Write(4u); writer.Write(number); }
+            else if (value is int[] numbers)
+            {
+                writer.Write(9u); writer.Write(5u); writer.Write((ulong)numbers.Length);
+                foreach (int item in numbers) writer.Write(item);
+            }
+            else if (value is string[] items)
+            {
+                writer.Write(9u); writer.Write(8u); writer.Write((ulong)items.Length);
+                foreach (string item in items) Text(item);
+            }
+        }
+    }
+
+    private static void CheckGgufFiles()
+    {
+        string root = Path.Combine(AppFiles.GetProjectDirectory(), "session-state", "gguf-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string llama = Path.Combine(root, "Llama model.gguf");
+            // The token list comes first to show that long lists are stepped over correctly.
+            WriteGguf(llama, ("tokenizer.ggml.tokens", new[] { "a", "bc", "" }), ("general.architecture", "llama"), ("general.type", "model"),
+                ("llama.block_count", 32), ("llama.context_length", 32768), ("llama.embedding_length", 4096),
+                ("llama.attention.head_count", 32), ("llama.attention.head_count_kv", 8));
+            Check(ModelMemory.NativeContextTokens(llama) == 32768 && ModelMemory.BytesPerToken(llama, 16) == 131072 &&
+                ModelMemory.BytesPerToken(llama, 8) == 65536 && ModelMemory.ContextTokens(llama, 1, 16) == 8192,
+                "GGUF context length and KV-cache memory come from the file header");
+            string hybrid = Path.Combine(root, "hybrid.gguf");
+            WriteGguf(hybrid, ("general.architecture", "qwen35moe"), ("qwen35moe.block_count", 41), ("qwen35moe.nextn_predict_layers", 1),
+                ("qwen35moe.full_attention_interval", 4), ("qwen35moe.embedding_length", 2048), ("qwen35moe.attention.head_count", 16),
+                ("qwen35moe.attention.head_count_kv", 2), ("qwen35moe.attention.key_length", 256), ("qwen35moe.attention.value_length", 256));
+            Check(ModelMemory.BytesPerToken(hybrid, 16) == 10 * 2 * 512 * 2, "GGUF KV-cache memory counts only the full-attention layers");
+            string perLayer = Path.Combine(root, "per-layer.gguf");
+            WriteGguf(perLayer, ("general.architecture", "lfm2"), ("lfm2.block_count", 3), ("lfm2.embedding_length", 64),
+                ("lfm2.attention.head_count", 4), ("lfm2.attention.head_count_kv", new[] { 0, 2, 0 }));
+            Check(ModelMemory.BytesPerToken(perLayer, 16) == 2 * 32 * 2, "GGUF KV-cache memory accepts a head count for each layer");
+            string weights = Path.Combine(root, "weights.gguf");
+            WriteGguf(weights, ("general.architecture", "llama"));
+            using (BinaryWriter writer = new(File.OpenWrite(weights)))
+            {
+                writer.Seek(8, SeekOrigin.Begin);
+                writer.Write(1UL); // One 256 x 1000 Q6_K tensor named "w".
+                writer.Seek(0, SeekOrigin.End);
+                writer.Write(1UL); writer.Write((byte)'w'); writer.Write(2u); writer.Write(256UL); writer.Write(1000UL); writer.Write(14u); writer.Write(0UL);
+            }
+            Check(GgufFile.GetMemoryBytes(weights) == 316800, "GGUF memory use counts unpacked weights plus the 10% OVMS adds");
+            string projector = Path.Combine(root, "projector.gguf");
+            WriteGguf(projector, ("general.architecture", "clip"), ("general.type", "mmproj"));
+            Check(GgufFile.TryRead(projector) is { IsCompanion: true } && GgufFile.TryRead(llama) is { IsCompanion: false },
+                "A vision projector is recognized as a companion file");
+            string damaged = Path.Combine(root, "damaged.gguf");
+            File.WriteAllBytes(damaged, File.ReadAllBytes(llama)[..60]);
+            Check(GgufFile.TryRead(damaged) is null && ModelMemory.NativeContextTokens(damaged) is null && ModelMemory.BytesPerToken(damaged, 16) is null,
+                "A damaged GGUF header is reported as unknown");
+
+            var arguments = OvmsServer.BuildArguments(llama, "llama model", "text_generation", "GPU.0", new Uri("http://127.0.0.1:8000"));
+            Check(arguments.Take(4).SequenceEqual(new[] { "--model_path", root, "--gguf_filename", "Llama model.gguf" }) &&
+                OvmsServer.ChatParserArguments(llama, "llama model").Count == 0,
+                "OVMS receives a GGUF model as its folder and file name, and chooses the parsers itself");
+            Check(!OvmsServer.BuildArguments(root, "folder", "text_generation", "GPU.0", new Uri("http://127.0.0.1:8000")).Contains("--gguf_filename"),
+                "Model folders are still passed to OVMS without a GGUF file name");
+
+            string models = Path.Combine(root, "models");
+            void Add(string relative, int size = 1)
+            {
+                string path = Path.Combine(models, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllBytes(path, new byte[size]);
+            }
+            Add("top.gguf");
+            Add(@"repo\main\a-Q4.gguf");
+            Add(@"repo\main\a-Q8.gguf");
+            Add(@"repo\main\mmproj-a.gguf");
+            Add(@"split\big-00001-of-00002.gguf", 3);
+            Add(@"split\big-00002-of-00002.gguf", 4);
+            Add(@"owner\pulled-gguf\graph.pbtxt");
+            Add(@"owner\pulled-gguf\b.gguf");
+            Add(@"owner\pulled\graph.pbtxt");
+            Add(@"native-ov\graph.pbtxt");
+            string[] found = WorkstationTab.FindModels(models);
+            Check(found.SequenceEqual(new[] { "native-ov", @"owner\pulled", @"owner\pulled-gguf\b.gguf", @"repo\main\a-Q4.gguf",
+                @"repo\main\a-Q8.gguf", @"split\big-00001-of-00002.gguf", "top.gguf" }),
+                "Select lists each GGUF model once, without projectors or later split parts: " + string.Join(", ", found));
+            Check(WorkstationTab.GetWeightBytes(Path.Combine(models, @"split\big-00001-of-00002.gguf")) == 7 &&
+                WorkstationTab.GetWeightBytes(Path.Combine(models, @"repo\main\a-Q4.gguf")) == 1,
+                "GGUF size counts all parts of a split model but not other files in the folder");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // Loads a real GGUF file with a real OVMS through the Workstation tab, then asks it one question.
+    private static async Task CheckGgufLoadAsync(string model, string device, string ovms)
+    {
+        string configPath = AppFiles.GetWorkbenchConfigPath();
+        string? config = File.Exists(configPath) ? File.ReadAllText(configPath) : null;
+        using Form1 form = new();
+        _ = form.Handle;
+        T Control<T>(string name) where T : Control => form.Controls.Find(name, true).OfType<T>().Single();
+        var workstation = (WorkstationTab)typeof(Form1).GetField("_workstation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        async Task ClickAsync(string name)
+        {
+            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(Control<Button>(name), [EventArgs.Empty]);
+            await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+        }
+        try
+        {
+            Control<TextBox>("txtOvmsExecutable").Text = ovms;
+            Control<TextBox>("txtOvmsPythonPath").Text = string.Empty;
+            await workstation.CheckAsync(CancellationToken.None);
+            var target = Control<ComboBox>("cboWorkstationTarget");
+            if (!target.Items.Contains(device)) target.Items.Add(device);
+            target.SelectedItem = device;
+            Control<TextBox>("address8060").Text = "http://localhost:8260";
+            Control<TextBox>("model8060").Text = model;
+            await ClickAsync("load8060");
+            string output = Control<RichTextBox>("txtOutput").Text;
+            Console.WriteLine(string.Join(Environment.NewLine, output.Split('\n').Where(line => !line.Contains("OVMS: ")).Select(line => line.TrimEnd())));
+            Check(Control<Label>("status8060").Text == "Running", "The GGUF model loads and replies");
+            using HttpClient client = new() { Timeout = TimeSpan.FromMinutes(5) };
+            using var response = await client.PostAsJsonAsync("http://127.0.0.1:8260/v3/chat/completions", new
+            {
+                model = Path.GetFileNameWithoutExtension(model).ToLowerInvariant(),
+                max_tokens = 40,
+                messages = new[] { new { role = "user", content = "What is the capital of France?" } },
+            });
+            Console.WriteLine(await response.Content.ReadAsStringAsync());
+            Check(response.IsSuccessStatusCode, "The GGUF model answers under its file name");
+        }
+        finally
+        {
+            await workstation.DisposeAsync();
+            if (config is not null) File.WriteAllText(configPath, config);
+            else if (File.Exists(configPath)) File.Delete(configPath);
         }
     }
 
@@ -136,7 +310,7 @@ internal static class Checks
             target.SelectedIndex = 0;
             var kvCacheSize = Control<ComboBox>("cboKvCacheSize");
             Check(kvCacheSize.Items.Cast<object>().Select(item => item.ToString()).SequenceEqual(
-                new[] { "32k", "64k", "128k", "256k - Native Max" }) && kvCacheSize.Text == "256k - Native Max",
+                new[] { "4k", "8k", "16k", "32k", "64k", "128k", "256k - Native Max" }) && kvCacheSize.Text == "256k - Native Max",
                 "The Workstation KV selector offers the requested sizes and defaults to Native Max");
             var kvCachePrecision = Control<ComboBox>("cboKvCachePrecision");
             Check(kvCachePrecision.Items.Cast<object>().Select(item => item.ToString()).SequenceEqual(
@@ -302,6 +476,22 @@ internal static class Checks
                 Check(!IsPortListening(IPAddress.Loopback, WorkstationTab.Ports[i]),
                     $"Disposal stops port {WorkstationTab.Ports[i]}");
             Check(!IsPortListening(IPAddress.Parse("127.0.0.2"), 8123), "Disposal stops OVMS bound to the selected local IP");
+            workstation.SelectSlot(0);
+            Control<TextBox>("address8000").Text = "http://0.0.0.0:8123";
+            Control<TextBox>("model8000").Text = MakeModel("wildcard-bind");
+            var wildcardArguments = OvmsServer.BuildArguments("model", "model", "text_generation", "CPU", new Uri("http://0.0.0.0:8123"));
+            Check(wildcardArguments.SkipWhile(argument => argument != "--rest_bind_address").Skip(1).First() == "0.0.0.0" &&
+                wildcardArguments.SkipWhile(argument => argument != "--grpc_bind_address").Skip(1).First() == "0.0.0.0",
+                "Wildcard binding is passed to OVMS for REST and gRPC");
+            await ClickAsync("load8000");
+            Check(Control<Label>("status8000").Text == "Running" && workstation.Address.Host == "127.0.0.1" &&
+                workstation.GetChatAddresses().Single().Host == "127.0.0.1" &&
+                Control<TextBox>("txtServerStatus").Text.Contains("Running (started here)"),
+                "A wildcard-bound server uses loopback for local readiness, status, and chat");
+            await ClickAsync("btnConnectServer");
+            Check(Control<ComboBox>("cboChatModel").Items.Cast<object>().Any(item => item.ToString() == "wildcard-bind"),
+                "Connect finds the wildcard-bound model through loopback");
+            await ClickAsync("unload8000");
             Control<TextBox>("address8000").Text = "http://localhost";
             using (TcpListener conflict = new(IPAddress.Loopback, 9000))
             {
@@ -310,6 +500,19 @@ internal static class Checks
                 Check(Control<Label>("status8000").Text == "Stopped" && Control<RichTextBox>("txtOutput").Text.Contains("gRPC port 9000"),
                     "An occupied gRPC port is reported instead of loading on a different row");
             }
+            workstation.Initialize();
+            workstation.SelectSlot(0);
+            TextBox address = Control<TextBox>("address8000");
+            Check(WorkstationTab.Ports.All(port => !Control<TextBox>($"address{port}").ReadOnly && Control<TextBox>($"address{port}").Enabled),
+                "Every workstation address field is editable");
+            address.Text = "http://example.invalid:8123";
+            Check(workstation.Address.Host == "example.invalid" && workstation.Address.Port == 8123 &&
+                Control<TextBox>("txtServerStatus").Text == "Address changed; use Connect to check the server.",
+                "Editing an address updates the selected URL without resolving the hostname");
+            typeof(Control).GetMethod("OnLeave", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(address, [EventArgs.Empty]);
+            Check(AppFiles.GetWorkbenchValue("workstationAddress8000") == address.Text &&
+                Control<TextBox>("txtServerStatus").Text == "Not connected to an app-started server",
+                "Leaving the address saves it and refreshes the status");
         }
         finally
         {
@@ -333,6 +536,7 @@ internal static class Checks
             using (Form1 form = new()) Check(form.Text == "ModelStation", "Application window is named ModelStation");
             await OvmsInstallerChecks.RunAsync(testRoot, Check);
             CheckPhiEndTokens();
+            CheckGgufFiles();
             var bundledPaths = OvmsPull.ResolveOvmsPaths("", "", testRoot);
             Check(bundledPaths.Executable == Path.Combine(testRoot, "ovms", "ovms.exe")
                 && bundledPaths.PythonFolder == Path.Combine(testRoot, "ovms", "python"),
@@ -376,6 +580,17 @@ internal static class Checks
             File.WriteAllText(Path.Combine(diffusion, "model_index.json"), "{\"_class_name\":\"StableDiffusionPipeline\"}");
             Check(ModelFiles.ClassifyModelRunPath(diffusion, diffusion, ModelFileKind.OpenVinoGenAiDirectory).RunPath == ModelRunPath.TextToImage,
                 "Image-generation models are not classified as chat models");
+            string flux3 = Path.Combine(testRoot, "flux3");
+            Directory.CreateDirectory(flux3);
+            File.WriteAllText(Path.Combine(flux3, "flux3_ov.json"), "{}");
+            string compatibilityError = "";
+            try { WorkstationTab.CheckModelServerCompatibility(flux3); }
+            catch (InvalidOperationException ex) { compatibilityError = ex.Message; }
+            Check(compatibilityError.Contains("FastSDCPU") && compatibilityError.Contains("https://github.com/rupeshs/fastsdcpu"),
+                "FastSDCPU FLUX.3 exports report an actionable incompatibility");
+            File.WriteAllText(Path.Combine(flux3, "model_index.json"), "{}");
+            WorkstationTab.CheckModelServerCompatibility(flux3);
+            WorkstationTab.CheckModelServerCompatibility(diffusion);
             string vision = Path.Combine(testRoot, "vision");
             Directory.CreateDirectory(vision);
             File.WriteAllText(Path.Combine(vision, "config.json"), "{\"model_type\":\"qwen2_vl\",\"vision_config\":{}}");
@@ -726,6 +941,86 @@ internal static class Checks
         await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Check(true, "Disconnecting the streaming client cancels generation");
         await server.StopAsync();
+    }
+
+    private static async Task CheckImageGenerationAsync()
+    {
+        using TcpListener probe = new(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using HttpListener listener = new();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        byte[] expected = Convert.FromBase64String(TestImageUrl().Split(',')[1]);
+        async Task ServeAsync(bool fail)
+        {
+            var context = await listener.GetContextAsync();
+            using var reader = new StreamReader(context.Request.InputStream);
+            using var body = JsonDocument.Parse(await reader.ReadToEndAsync());
+            Check(context.Request.Url!.AbsolutePath == "/v3/images/generations"
+                && body.RootElement.GetProperty("model").GetString() == "fixture"
+                && body.RootElement.GetProperty("prompt").GetString() == "draw an apple"
+                && body.RootElement.GetProperty("size").GetString() == "512x512"
+                && body.RootElement.GetProperty("num_inference_steps").GetInt32() == 4,
+                "Image mode sends the prompt and settings to the image endpoint");
+            context.Response.StatusCode = fail ? 400 : 200;
+            string result = fail ? "bad request" : JsonSerializer.Serialize(new { data = new[] { new { b64_json = Convert.ToBase64String(expected) } } });
+            byte[] data = Encoding.UTF8.GetBytes(result);
+            await context.Response.OutputStream.WriteAsync(data);
+            context.Response.Close();
+        }
+        var endpoint = ChatEndpoint.OpenVino(new Uri($"http://127.0.0.1:{port}/"));
+        Task server = ServeAsync(false);
+        byte[] result = await OvmsChat.GenerateImageAsync(endpoint, "fixture", "draw an apple", CancellationToken.None);
+        await server;
+        Check(result.SequenceEqual(expected), "Image response bytes are decoded without alteration");
+        server = ServeAsync(true);
+        string error = "";
+        try { await OvmsChat.GenerateImageAsync(endpoint, "fixture", "draw an apple", CancellationToken.None); }
+        catch (InvalidOperationException ex) { error = ex.Message; }
+        await server;
+        Check(error.Contains("400") && error.Contains("bad request"), "Image server errors are reported");
+
+        string root = Path.Combine(AppFiles.GetProjectDirectory(), "session-state", "image-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using ComboBox models = new();
+            using RichTextBox transcript = new();
+            using TextBox input = new() { Text = "draw an apple" };
+            using Label images = new();
+            using Label folder = new();
+            using Label speed = new();
+            using Button send = new();
+            using CheckBox tools = new();
+            using CheckBox commands = new();
+            using CheckBox imageMode = new();
+            Uri address = endpoint.Address;
+            ChatTab tab = new(new OvmsChat(), WebTools.Load(), () => address, () => [address], models, transcript, input,
+                images, folder, speed, send, tools, commands, imageMode, (uri, name) => name == "fixture",
+                () => root, _ => null, _ => { });
+            models.SelectedIndexChanged += (_, _) => tab.UpdateModelMode();
+            async Task ListAsync()
+            {
+                var context = await listener.GetContextAsync();
+                byte[] data = Encoding.UTF8.GetBytes("{\"data\":[{\"id\":\"fixture\"}]}");
+                await context.Response.OutputStream.WriteAsync(data);
+                context.Response.Close();
+            }
+            server = ListAsync();
+            await tab.RefreshAsync(CancellationToken.None);
+            await server;
+            Check(imageMode.Checked, "App-started image models select image generation mode");
+            server = ServeAsync(false);
+            await tab.SendAsync(CancellationToken.None);
+            await server;
+            string[] files = Directory.GetFiles(Path.Combine(root, "Generated Images"), "*.png");
+            using var saved = Image.FromFile(files.Single());
+            Check(saved.Width == 3 && saved.Height == 2 && transcript.Text.Contains(files[0]),
+                "Chat saves the generated PNG and reports its path");
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     private static async Task CheckChatUsageAsync()

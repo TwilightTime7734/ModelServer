@@ -19,6 +19,7 @@ internal sealed class OvmsTab(TextBox executable, TextBox python, TextBox export
         _initializing = true;
         executable.PlaceholderText = "Automatic OVMS download (leave blank)";
         python.PlaceholderText = "Python folder beside OVMS (leave blank)";
+        exportTools.PlaceholderText = "Bundled Optimum CLI (leave blank), or select an installed optimum-cli.exe";
         executable.Text = settings.OvmsExecutable;
         python.Text = settings.PythonRuntimePath;
         exportTools.Text = settings.ExportToolsPath;

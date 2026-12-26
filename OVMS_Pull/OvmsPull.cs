@@ -211,11 +211,11 @@ internal static class OvmsPull
             return result;
         }
 
-        result.Lines.Add($"Export tools folder: {plan.ExportToolsPath}");
-        string? optimumCli = FindExecutableOnPath("optimum-cli.exe", pathEntries);
+        result.Lines.Add(string.IsNullOrWhiteSpace(plan.ExportToolsPath) ? "Optimum source: bundled exporter" : $"Optimum override: {plan.ExportToolsPath}");
+        string? optimumCli = FindExecutableOnPath("optimum-cli.exe", GetOptimumDirectories(plan));
         if (string.IsNullOrWhiteSpace(optimumCli))
         {
-            AddStackFailure(result, "optimum-cli.exe was not found on the generated PATH. Set the export tools folder to the folder containing the working optimum-cli.exe.");
+            AddStackFailure(result, "optimum-cli.exe was not found in the selected exporter. Check the Optimum CLI setting or restore the bundled exporter.");
         }
         else
         {
@@ -353,18 +353,17 @@ internal static class OvmsPull
             return;
         }
 
-        string[] exportToolPaths = SplitPathList(plan.ExportToolsPath).ToArray();
-        if (exportToolPaths.Length == 0)
+        IReadOnlyList<string> exportToolPaths = GetOptimumDirectories(plan);
+        string? selectedCli = FindExecutableOnPath("optimum-cli.exe", exportToolPaths);
+        if (selectedCli is null)
         {
-            throw new DirectoryNotFoundException("No export tools folder was provided.");
+            throw new FileNotFoundException($"Optimum CLI was not found in: {string.Join("; ", exportToolPaths)}. Select an installed optimum-cli.exe or restore the bundled exporter.");
         }
 
-        foreach (string exportToolPath in exportToolPaths)
+        string competingCli = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(plan.OvmsExecutable))!, "optimum-cli.exe");
+        if (File.Exists(competingCli) && !Path.GetFullPath(selectedCli).Equals(competingCli, StringComparison.OrdinalIgnoreCase))
         {
-            if (!Directory.Exists(exportToolPath))
-            {
-                throw new DirectoryNotFoundException($"Export tools folder was not found: {exportToolPath}");
-            }
+            throw new InvalidOperationException($"The Optimum CLI beside OVMS could override the selected exporter: {competingCli}. Remove or rename it, or select it in Settings.");
         }
     }
 
@@ -431,14 +430,11 @@ internal static class OvmsPull
 
     internal static IReadOnlyList<string> BuildOvmsPathPrefixEntries(OvmsPullPlan plan)
     {
-        List<string> entries = new()
-        {
-            plan.PythonRuntimePath,
-        };
+        List<string> entries = new();
 
         if (!plan.IsGgufPull)
         {
-            foreach (string exportPath in SplitPathList(plan.ExportToolsPath))
+            foreach (string exportPath in GetOptimumDirectories(plan))
             {
                 entries.Add(exportPath);
                 if (Path.GetFileName(exportPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
@@ -450,11 +446,26 @@ internal static class OvmsPull
             }
         }
 
+        entries.Add(plan.PythonRuntimePath);
         return entries
             .Where(entry => !string.IsNullOrWhiteSpace(entry))
             .Select(entry => Path.GetFullPath(entry))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
+    }
+
+    internal static IReadOnlyList<string> GetOptimumDirectories(OvmsPullPlan plan)
+    {
+        if (string.IsNullOrWhiteSpace(plan.ExportToolsPath))
+            return [Path.Combine(AppContext.BaseDirectory, "optimum-exporter", "Scripts")];
+
+        return SplitPathList(plan.ExportToolsPath).Select(path =>
+        {
+            if (!Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase)) return path;
+            if (!Path.GetFileName(path).Equals("optimum-cli.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Select an executable named optimum-cli.exe.");
+            return Path.GetDirectoryName(Path.GetFullPath(path))!;
+        }).ToArray();
     }
 
     internal static string? FindExecutableOnPath(string executableName, IEnumerable<string> pathEntries)

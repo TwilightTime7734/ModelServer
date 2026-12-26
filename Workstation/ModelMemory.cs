@@ -14,6 +14,9 @@ internal static class ModelMemory
 
     internal static IReadOnlyList<(string Label, int? Tokens)> KvCacheSizes { get; } =
     [
+        ("4k", 4 * 1024),
+        ("8k", 8 * 1024),
+        ("16k", 16 * 1024),
         ("32k", 32 * 1024),
         ("64k", 64 * 1024),
         ("128k", 128 * 1024),
@@ -49,8 +52,10 @@ internal static class ModelMemory
         return Math.Min(requested, CacheGigabytes(gpuMemoryBytes, weightBytes));
     }
 
+    // modelPath is a model folder, or a .gguf file, which carries these numbers in its own header.
     internal static int? NativeContextTokens(string modelPath)
     {
+        if (GgufFile.IsGguf(modelPath)) return GgufFile.TryRead(modelPath)?.ContextTokens;
         string config = Path.Combine(modelPath, "config.json");
         if (!File.Exists(config)) return null;
         try
@@ -75,6 +80,8 @@ internal static class ModelMemory
     internal static long? BytesPerToken(string modelPath, int precisionBits)
     {
         if (precisionBits is not (4 or 8 or 16)) throw new ArgumentOutOfRangeException(nameof(precisionBits));
+        if (GgufFile.IsGguf(modelPath))
+            return GgufFile.TryRead(modelPath)?.KvValuesPerToken is { } values ? (values * precisionBits + 7) / 8 : null;
         string config = Path.Combine(modelPath, "config.json");
         if (!File.Exists(config)) return null;
         try

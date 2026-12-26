@@ -33,7 +33,8 @@ namespace WorkStationC_
             _serverStatusTimer.Start();
             _chat = new(new OvmsChat(), WebTools.Load(), GetServerAddress, _workstation.GetChatAddresses,
                 cboChatModel, txtChatTranscript, txtChatInput, lblChatImages, lblChatFolder, lblChatSpeed, btnChatSend,
-                chkChatTools, chkChatRunCommands, GetContextTokens, AppendOutput);
+                chkChatTools, chkChatRunCommands, chkChatImageGeneration, _workstation.IsImageModel, AppFiles.GetModelRoot, GetContextTokens, AppendOutput);
+            cboChatModel.SelectedIndexChanged += (_, _) => _chat.UpdateModelMode();
             chkChatTools.CheckedChanged += (_, _) => _chat.ShowToolStatus();
             chkChatRunCommands.CheckedChanged += (_, _) => _chat.ShowToolStatus();
             _downloads = new(txtDownloadUrl, progressDownload, lblDownloadStatus, AppendOutput);
@@ -224,8 +225,20 @@ namespace WorkStationC_
         private void btnBrowseOvmsPythonPath_Click(object? sender, EventArgs e) => BrowseSettingFolder(
             txtOvmsPythonPath, "Select the Python DLL folder");
 
-        private void btnBrowseOvmsExportToolsPath_Click(object? sender, EventArgs e) => BrowseSettingFolder(
-            txtOvmsExportToolsPath, "Select the export tools folder");
+        private void btnBrowseOvmsExportToolsPath_Click(object? sender, EventArgs e)
+        {
+            string current = txtOvmsExportToolsPath.Text.Trim();
+            using OpenFileDialog dialog = new()
+            {
+                Title = "Select the installed Optimum CLI",
+                Filter = "Optimum CLI|optimum-cli.exe",
+                InitialDirectory = File.Exists(current) ? Path.GetDirectoryName(current) : null,
+                FileName = "optimum-cli.exe",
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            txtOvmsExportToolsPath.Text = dialog.FileName;
+            _ovms.SavePathSettingsFromBrowse();
+        }
 
         private void BrowseSettingFolder(TextBox target, string description)
         {
@@ -355,7 +368,7 @@ namespace WorkStationC_
 
         private void btnHelp_Click(object? sender, EventArgs e) => AppendOutput(tabMain.SelectedTab?.Name switch
         {
-            "tabWorkstation" => "Choose a model target and enter a URL in the desired row. Select a KV size and precision before loading a text-generation model. Auto (default) lets OpenVINO choose the KV precision; explicit choices are f16, u8, and u4. Auto memory estimates conservatively assume f16. The 32k, 64k, and 128k sizes reserve cache for that context; 256k - Native Max uses the model's configured maximum and targets a 5 GB cache when GPU memory allows. Cache size is limited by available GPU memory, and the model's native context remains the maximum for a single conversation. Load starts OVMS bound to localhost or the IP address assigned to this workstation, using the URL's port. Use Connect for an already-running server on another machine. Each Unload button stops only its own app-started model.",
+            "tabWorkstation" => "Choose a model target and enter a URL in the desired row. Select lists model folders ending in -ov, models pulled with OVMS Pull, and .gguf files under the main model folder; you can also type the full path of a .gguf file. GGUF models need OVMS 2026.5.1 or newer (the automatic install provides it) and are text only. Select a KV size and precision before loading a text-generation model. Auto (default) lets OpenVINO choose the KV precision; explicit choices are f16, u8, and u4. Auto memory estimates conservatively assume f16. The 4k, 8k, 16k, 32k, 64k, and 128k sizes reserve cache for that context; 256k - Native Max uses the model's configured maximum and targets a 5 GB cache when GPU memory allows. Cache size is limited by available GPU memory, and the model's native context remains the maximum for a single conversation. Load starts OVMS bound to localhost or the IP address assigned to this workstation, using the URL's port. Use Connect for an already-running server on another machine. Each Unload button stops only its own app-started model.",
             "tabChat" => "Type a message and press Enter or Send (Shift+Enter adds a new line). Chat discovers models from the Workstation OVMS servers. Add Images sends pictures to vision models. New Chat forgets the conversation. Cancel stops a reply. With 'Let the model use tools' on, the model can search the web and read pages. Working Folder lets it list, read, and write files in that folder and its subfolders without asking; anything outside asks you first. With a Working Folder the model can also run commands there; each command asks you first unless 'Run commands without asking' is checked.",
             "tabDownloads" => "Enter a Hugging Face model name such as Qwen/Qwen2.5-VL-7B-Instruct, or paste a Hugging Face/direct file URL. Find lists files and recommends Download or OVMS Pull; Download saves them under the main model folder. Convert with OVMS Pull fills in the OVMS Pull tab for original (.safetensors) or GGUF models, which creates the files OVMS needs. Cancel stops the current operation.",
             "tabOvmsPull" => "Choose a source and settings. Preview shows the command; Start Pull checks dependencies and opens Command Prompt. Defaults are in ovms-settings.json.",

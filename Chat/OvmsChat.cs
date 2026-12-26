@@ -94,6 +94,26 @@ internal sealed partial class OvmsChat
             .ToArray();
     }
 
+    internal static async Task<byte[]> GenerateImageAsync(ChatEndpoint endpoint, string model, string prompt, CancellationToken cancellationToken)
+    {
+        JsonObject body = new() { ["model"] = model, ["prompt"] = prompt, ["size"] = "512x512", ["num_inference_steps"] = 4 };
+        using HttpRequestMessage request = new(HttpMethod.Post, endpoint.ImageGenerationsUri)
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        AddAuthorization(request, endpoint);
+        using var response = await Http.SendAsync(request, cancellationToken);
+        string result = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"The image server answered {(int)response.StatusCode}: {result}");
+        using var json = JsonDocument.Parse(result);
+        if (!json.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array || data.GetArrayLength() == 0
+            || !data[0].TryGetProperty("b64_json", out var image) || image.ValueKind != JsonValueKind.String)
+            throw new InvalidDataException("The image server did not return an image.");
+        try { return Convert.FromBase64String(image.GetString()!); }
+        catch (FormatException ex) { throw new InvalidDataException("The image server returned invalid base64 image data.", ex); }
+    }
+
     private sealed class ToolCall
     {
         public string Id = string.Empty;

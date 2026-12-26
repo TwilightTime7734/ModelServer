@@ -138,6 +138,7 @@ namespace WorkStationC_
             btnChatFolder = new Button();
             btnChatFolderClear = new Button();
             chkChatRunCommands = new CheckBox();
+            chkChatImageGeneration = new CheckBox();
             txtChatInput = new TextBox();
             btnChatAttach = new Button();
             btnChatSend = new Button();
@@ -240,7 +241,7 @@ namespace WorkStationC_
             mainSplit.Panel2.Controls.Add(outputLayout);
             mainSplit.Panel2MinSize = 120;
             mainSplit.Size = new Size(1073, 763);
-            mainSplit.SplitterDistance = 412;
+            mainSplit.SplitterDistance = 340;
             mainSplit.SplitterWidth = 12;
             mainSplit.TabIndex = 2;
             // 
@@ -257,7 +258,7 @@ namespace WorkStationC_
             tabMain.Name = "tabMain";
             tabMain.Padding = new Point(14, 6);
             tabMain.SelectedIndex = 0;
-            tabMain.Size = new Size(1071, 410);
+            tabMain.Size = new Size(1071, 338);
             tabMain.TabIndex = 0;
             tabMain.SelectedIndexChanged += tabMain_SelectedIndexChanged;
             // 
@@ -268,7 +269,7 @@ namespace WorkStationC_
             tabWorkstation.Location = new Point(4, 32);
             tabWorkstation.Name = "tabWorkstation";
             tabWorkstation.Padding = new Padding(12, 12, 12, 6);
-            tabWorkstation.Size = new Size(1063, 374);
+            tabWorkstation.Size = new Size(1063, 302);
             tabWorkstation.TabIndex = 0;
             tabWorkstation.Text = "Workstation";
             // 
@@ -873,7 +874,7 @@ namespace WorkStationC_
             tabDownloads.Location = new Point(4, 32);
             tabDownloads.Name = "tabDownloads";
             tabDownloads.Padding = new Padding(3);
-            tabDownloads.Size = new Size(1063, 382);
+            tabDownloads.Size = new Size(1063, 310);
             tabDownloads.TabIndex = 1;
             tabDownloads.Text = "Downloads";
             // 
@@ -884,7 +885,7 @@ namespace WorkStationC_
             modelsScroll.Dock = DockStyle.Fill;
             modelsScroll.Location = new Point(3, 3);
             modelsScroll.Name = "modelsScroll";
-            modelsScroll.Size = new Size(1057, 376);
+            modelsScroll.Size = new Size(1057, 304);
             modelsScroll.TabIndex = 0;
             // 
             // modelsLayout
@@ -971,7 +972,7 @@ namespace WorkStationC_
             tabOvmsPull.Location = new Point(4, 32);
             tabOvmsPull.Name = "tabOvmsPull";
             tabOvmsPull.Padding = new Padding(12);
-            tabOvmsPull.Size = new Size(1063, 382);
+            tabOvmsPull.Size = new Size(1063, 310);
             tabOvmsPull.TabIndex = 2;
             tabOvmsPull.Text = "OVMS Pull";
             // 
@@ -1005,7 +1006,7 @@ namespace WorkStationC_
             ovmsPullLayout.Location = new Point(12, 12);
             ovmsPullLayout.Name = "ovmsPullLayout";
             ovmsPullLayout.Padding = new Padding(10);
-            ovmsPullLayout.Size = new Size(1039, 358);
+            ovmsPullLayout.Size = new Size(1039, 286);
             ovmsPullLayout.TabIndex = 0;
             // 
             // lblOvmsPullHeading
@@ -1125,7 +1126,7 @@ namespace WorkStationC_
             txtOvmsModelRepository.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             txtOvmsModelRepository.Location = new Point(660, 175);
             txtOvmsModelRepository.Name = "txtOvmsModelRepository";
-            txtOvmsModelRepository.Size = new Size(151, 25);
+            txtOvmsModelRepository.Size = new Size(134, 25);
             txtOvmsModelRepository.TabIndex = 20;
             // 
             // lblOvmsLogPath
@@ -1141,7 +1142,7 @@ namespace WorkStationC_
             txtOvmsLogPath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             txtOvmsLogPath.Location = new Point(660, 215);
             txtOvmsLogPath.Name = "txtOvmsLogPath";
-            txtOvmsLogPath.Size = new Size(151, 25);
+            txtOvmsLogPath.Size = new Size(134, 25);
             txtOvmsLogPath.TabIndex = 22;
             // 
             // chkOvmsOverwrite
@@ -1198,7 +1199,7 @@ namespace WorkStationC_
             lblOvmsPullStatus.ForeColor = SystemColors.GrayText;
             lblOvmsPullStatus.Location = new Point(720, 253);
             lblOvmsPullStatus.Name = "lblOvmsPullStatus";
-            lblOvmsPullStatus.Size = new Size(91, 34);
+            lblOvmsPullStatus.Size = new Size(74, 34);
             lblOvmsPullStatus.TabIndex = 28;
             lblOvmsPullStatus.Text = "Ready";
             lblOvmsPullStatus.TextAlign = ContentAlignment.MiddleLeft;
@@ -1209,7 +1210,7 @@ namespace WorkStationC_
             tabSetting.Location = new Point(4, 32);
             tabSetting.Name = "tabSetting";
             tabSetting.Padding = new Padding(12);
-            tabSetting.Size = new Size(1063, 382);
+            tabSetting.Size = new Size(1063, 310);
             tabSetting.TabIndex = 3;
             tabSetting.Text = "Setting";
             // 
@@ -1234,7 +1235,7 @@ namespace WorkStationC_
             settingLayout.Location = new Point(12, 12);
             settingLayout.Name = "settingLayout";
             settingLayout.Padding = new Padding(10);
-            settingLayout.Size = new Size(1039, 358);
+            settingLayout.Size = new Size(1039, 286);
             settingLayout.TabIndex = 0;
             // 
             // lblSettingHeading
@@ -1301,7 +1302,7 @@ namespace WorkStationC_
             lblOvmsExportToolsPath.Name = "lblOvmsExportToolsPath";
             lblOvmsExportToolsPath.Size = new Size(120, 25);
             lblOvmsExportToolsPath.TabIndex = 5;
-            lblOvmsExportToolsPath.Text = "Export tools folder";
+            lblOvmsExportToolsPath.Text = "Optimum CLI";
             // 
             // txtOvmsExportToolsPath
             // 
@@ -1361,7 +1362,7 @@ namespace WorkStationC_
             tabChat.Location = new Point(4, 32);
             tabChat.Name = "tabChat";
             tabChat.Padding = new Padding(8);
-            tabChat.Size = new Size(1063, 382);
+            tabChat.Size = new Size(1063, 310);
             tabChat.TabIndex = 4;
             tabChat.Text = "Chat";
             // 
@@ -1384,6 +1385,7 @@ namespace WorkStationC_
             chatLayout.Controls.Add(btnChatFolder, 2, 3);
             chatLayout.Controls.Add(btnChatFolderClear, 3, 3);
             chatLayout.Controls.Add(chkChatRunCommands, 0, 4);
+            chatLayout.Controls.Add(chkChatImageGeneration, 2, 4);
             chatLayout.Controls.Add(txtChatInput, 0, 5);
             chatLayout.Controls.Add(btnChatAttach, 2, 5);
             chatLayout.Controls.Add(btnChatSend, 3, 5);
@@ -1399,7 +1401,7 @@ namespace WorkStationC_
             chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
             chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76F));
             chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20F));
-            chatLayout.Size = new Size(1047, 366);
+            chatLayout.Size = new Size(1047, 294);
             chatLayout.TabIndex = 0;
             // 
             // lblChatModel
@@ -1421,7 +1423,7 @@ namespace WorkStationC_
             cboChatModel.BackColor = Color.FromArgb(45, 45, 45);
             cboChatModel.DropDownStyle = ComboBoxStyle.DropDownList;
             cboChatModel.ForeColor = Color.Gainsboro;
-            cboChatModel.Location = new Point(60, 7);
+            cboChatModel.Location = new Point(60, 6);
             cboChatModel.Name = "cboChatModel";
             cboChatModel.Size = new Size(744, 25);
             cboChatModel.TabIndex = 1;
@@ -1465,7 +1467,7 @@ namespace WorkStationC_
             txtChatTranscript.Location = new Point(3, 41);
             txtChatTranscript.Name = "txtChatTranscript";
             txtChatTranscript.ReadOnly = true;
-            txtChatTranscript.Size = new Size(1041, 126);
+            txtChatTranscript.Size = new Size(1041, 54);
             txtChatTranscript.TabIndex = 4;
             txtChatTranscript.Text = "";
             // 
@@ -1476,7 +1478,7 @@ namespace WorkStationC_
             chatLayout.SetColumnSpan(lblChatImages, 2);
             lblChatImages.Dock = DockStyle.Fill;
             lblChatImages.ForeColor = Color.Silver;
-            lblChatImages.Location = new Point(3, 170);
+            lblChatImages.Location = new Point(3, 98);
             lblChatImages.Name = "lblChatImages";
             lblChatImages.Size = new Size(801, 32);
             lblChatImages.TabIndex = 8;
@@ -1491,7 +1493,7 @@ namespace WorkStationC_
             chatLayout.SetColumnSpan(chkChatTools, 2);
             chkChatTools.Dock = DockStyle.Fill;
             chkChatTools.ForeColor = Color.Gainsboro;
-            chkChatTools.Location = new Point(810, 173);
+            chkChatTools.Location = new Point(810, 101);
             chkChatTools.Name = "chkChatTools";
             chkChatTools.Size = new Size(234, 26);
             chkChatTools.TabIndex = 9;
@@ -1505,7 +1507,7 @@ namespace WorkStationC_
             chatLayout.SetColumnSpan(lblChatFolder, 2);
             lblChatFolder.Dock = DockStyle.Fill;
             lblChatFolder.ForeColor = Color.Gainsboro;
-            lblChatFolder.Location = new Point(3, 202);
+            lblChatFolder.Location = new Point(3, 130);
             lblChatFolder.Name = "lblChatFolder";
             lblChatFolder.Size = new Size(801, 36);
             lblChatFolder.TabIndex = 10;
@@ -1518,7 +1520,7 @@ namespace WorkStationC_
             btnChatFolder.Dock = DockStyle.Fill;
             btnChatFolder.FlatStyle = FlatStyle.Flat;
             btnChatFolder.ForeColor = Color.Gainsboro;
-            btnChatFolder.Location = new Point(810, 205);
+            btnChatFolder.Location = new Point(810, 133);
             btnChatFolder.Name = "btnChatFolder";
             btnChatFolder.Size = new Size(114, 30);
             btnChatFolder.TabIndex = 11;
@@ -1532,7 +1534,7 @@ namespace WorkStationC_
             btnChatFolderClear.Dock = DockStyle.Fill;
             btnChatFolderClear.FlatStyle = FlatStyle.Flat;
             btnChatFolderClear.ForeColor = Color.Gainsboro;
-            btnChatFolderClear.Location = new Point(930, 205);
+            btnChatFolderClear.Location = new Point(930, 133);
             btnChatFolderClear.Name = "btnChatFolderClear";
             btnChatFolderClear.Size = new Size(114, 30);
             btnChatFolderClear.TabIndex = 12;
@@ -1544,15 +1546,29 @@ namespace WorkStationC_
             // 
             chkChatRunCommands.AutoSize = true;
             chkChatRunCommands.BackColor = Color.FromArgb(30, 30, 30);
-            chatLayout.SetColumnSpan(chkChatRunCommands, 4);
+            chatLayout.SetColumnSpan(chkChatRunCommands, 2);
             chkChatRunCommands.Dock = DockStyle.Fill;
             chkChatRunCommands.ForeColor = Color.Gainsboro;
-            chkChatRunCommands.Location = new Point(3, 241);
+            chkChatRunCommands.Location = new Point(3, 169);
             chkChatRunCommands.Name = "chkChatRunCommands";
-            chkChatRunCommands.Size = new Size(1041, 26);
+            chkChatRunCommands.Size = new Size(801, 26);
             chkChatRunCommands.TabIndex = 13;
             chkChatRunCommands.Text = "Run commands without asking (commands can change anything on this PC, not only the working folder)";
             chkChatRunCommands.UseVisualStyleBackColor = false;
+            // 
+            // chkChatImageGeneration
+            // 
+            chkChatImageGeneration.AutoSize = true;
+            chkChatImageGeneration.BackColor = Color.FromArgb(30, 30, 30);
+            chatLayout.SetColumnSpan(chkChatImageGeneration, 2);
+            chkChatImageGeneration.Dock = DockStyle.Fill;
+            chkChatImageGeneration.ForeColor = Color.Gainsboro;
+            chkChatImageGeneration.Location = new Point(810, 169);
+            chkChatImageGeneration.Name = "chkChatImageGeneration";
+            chkChatImageGeneration.Size = new Size(234, 26);
+            chkChatImageGeneration.TabIndex = 14;
+            chkChatImageGeneration.Text = "Generate images (512 x 512)";
+            chkChatImageGeneration.UseVisualStyleBackColor = false;
             // 
             // txtChatInput
             // 
@@ -1561,7 +1577,7 @@ namespace WorkStationC_
             chatLayout.SetColumnSpan(txtChatInput, 2);
             txtChatInput.Dock = DockStyle.Fill;
             txtChatInput.ForeColor = Color.Gainsboro;
-            txtChatInput.Location = new Point(3, 273);
+            txtChatInput.Location = new Point(3, 201);
             txtChatInput.Multiline = true;
             txtChatInput.Name = "txtChatInput";
             txtChatInput.PlaceholderText = "Type a message. Enter sends; Shift+Enter starts a new line.";
@@ -1576,7 +1592,7 @@ namespace WorkStationC_
             btnChatAttach.Dock = DockStyle.Fill;
             btnChatAttach.FlatStyle = FlatStyle.Flat;
             btnChatAttach.ForeColor = Color.Gainsboro;
-            btnChatAttach.Location = new Point(810, 273);
+            btnChatAttach.Location = new Point(810, 201);
             btnChatAttach.Name = "btnChatAttach";
             btnChatAttach.Size = new Size(114, 70);
             btnChatAttach.TabIndex = 6;
@@ -1591,7 +1607,7 @@ namespace WorkStationC_
             btnChatSend.FlatStyle = FlatStyle.Flat;
             btnChatSend.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
             btnChatSend.ForeColor = Color.White;
-            btnChatSend.Location = new Point(930, 273);
+            btnChatSend.Location = new Point(930, 201);
             btnChatSend.Name = "btnChatSend";
             btnChatSend.Size = new Size(114, 70);
             btnChatSend.TabIndex = 7;
@@ -1604,7 +1620,7 @@ namespace WorkStationC_
             chatLayout.SetColumnSpan(lblChatSpeed, 4);
             lblChatSpeed.Dock = DockStyle.Fill;
             lblChatSpeed.ForeColor = Color.Silver;
-            lblChatSpeed.Location = new Point(3, 346);
+            lblChatSpeed.Location = new Point(3, 274);
             lblChatSpeed.Name = "lblChatSpeed";
             lblChatSpeed.Size = new Size(1041, 20);
             lblChatSpeed.TabIndex = 14;
@@ -1623,7 +1639,7 @@ namespace WorkStationC_
             outputLayout.RowCount = 2;
             outputLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             outputLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58F));
-            outputLayout.Size = new Size(1071, 337);
+            outputLayout.Size = new Size(1071, 409);
             outputLayout.TabIndex = 0;
             // 
             // grpOutput
@@ -1632,7 +1648,7 @@ namespace WorkStationC_
             grpOutput.Dock = DockStyle.Fill;
             grpOutput.Location = new Point(3, 3);
             grpOutput.Name = "grpOutput";
-            grpOutput.Size = new Size(1065, 273);
+            grpOutput.Size = new Size(1065, 345);
             grpOutput.TabIndex = 0;
             grpOutput.TabStop = false;
             grpOutput.Text = "Output";
@@ -1649,7 +1665,7 @@ namespace WorkStationC_
             outputContentLayout.RowCount = 2;
             outputContentLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
             outputContentLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            outputContentLayout.Size = new Size(1059, 251);
+            outputContentLayout.Size = new Size(1059, 323);
             outputContentLayout.TabIndex = 0;
             // 
             // lblOutputInfo
@@ -1673,7 +1689,7 @@ namespace WorkStationC_
             txtOutput.Location = new Point(3, 27);
             txtOutput.Name = "txtOutput";
             txtOutput.ReadOnly = true;
-            txtOutput.Size = new Size(1053, 221);
+            txtOutput.Size = new Size(1053, 293);
             txtOutput.TabIndex = 1;
             txtOutput.Text = "ModelStation initialized.\n";
             // 
@@ -1687,7 +1703,7 @@ namespace WorkStationC_
             outputButtons.Controls.Add(activityLayout, 1, 0);
             outputButtons.Controls.Add(btnHelp, 2, 0);
             outputButtons.Dock = DockStyle.Fill;
-            outputButtons.Location = new Point(3, 282);
+            outputButtons.Location = new Point(3, 354);
             outputButtons.Name = "outputButtons";
             outputButtons.Padding = new Padding(0, 6, 0, 0);
             outputButtons.RowCount = 1;
@@ -1887,6 +1903,7 @@ namespace WorkStationC_
         private Button btnChatFolder;
         private Button btnChatFolderClear;
         private CheckBox chkChatRunCommands;
+        private CheckBox chkChatImageGeneration;
         private TabPage tabDownloads;
         private Panel modelsScroll;
         private Panel modelsLayout;

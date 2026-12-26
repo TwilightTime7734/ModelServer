@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Http.Json;
 using System.Text.Json;
 using static WorkStationC_.AppFiles;
 
@@ -18,10 +19,13 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
     // Set by Load Model before the server starts; only meaningful while IsRunning.
     public int? ContextTokens { get; set; }
 
+    // modelPath is a model folder, or a .gguf file, which OVMS takes as a folder and a file name.
     internal static IReadOnlyList<string> BuildArguments(string modelPath, string modelName, string task, string device, Uri address,
         IReadOnlyList<string>? extraArguments = null) =>
     [
-        "--model_path", modelPath,
+        .. GgufFile.IsGguf(modelPath)
+            ? new[] { "--model_path", Path.GetDirectoryName(modelPath)!, "--gguf_filename", Path.GetFileName(modelPath) }
+            : ["--model_path", modelPath],
         "--model_name", modelName,
         "--task", task,
         "--target_device", device,
@@ -34,6 +38,7 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
 
     // Tool and reasoning parsers let OVMS return tool calls and thinking as structured data.
     // A model's own graph.pbtxt already sets them, so they are only added when there is no graph file.
+    // None are added for a .gguf file: OVMS picks them from the chat template inside it.
     internal static IReadOnlyList<string> ChatParserArguments(string modelPath, string modelName)
     {
         if (File.Exists(OvmsGraph.GraphPath(modelPath))) return [];
@@ -69,8 +74,9 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
     {
         if (IsRunning) throw new InvalidOperationException("This OVMS slot is already running. Unload it before starting another model.");
         await StopAsync();
-        if (await IsAnsweringAsync(address, cancellationToken))
-            throw new InvalidOperationException($"Another server is already using {address}. Stop it first, or press Connect to chat with it.");
+        Uri clientAddress = WorkstationTab.ClientAddress(address);
+        if (await IsAnsweringAsync(clientAddress, cancellationToken))
+            throw new InvalidOperationException($"Another server is already using {clientAddress}. Stop it first, or press Connect to chat with it.");
         if (task == "text_generation" && PhiEndTokens.Update(modelPath))
             output($"Updated {Path.Combine(modelPath, "generation_config.json")} with Phi chat end tokens.");
         await OvmsInstaller.EnsureAvailableAsync(executable, output, cancellationToken);
@@ -114,7 +120,11 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
         _process = process;
         ModelName = modelName;
         Device = device;
-        try { await WaitUntilReadyAsync(process, address, modelName, cancellationToken); }
+        try
+        {
+            await WaitUntilReadyAsync(process, clientAddress, modelName, cancellationToken);
+            if (GgufFile.IsGguf(modelPath)) await CheckFirstReplyAsync(process, clientAddress, modelName, cancellationToken);
+        }
         catch
         {
             await StopAsync();
@@ -123,7 +133,7 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
     }
 
     // OVMS error lines look like "[time][thread][area][error][file:line] message"; the reason often follows on
-    // the next line without a bracket. Kept so a failed load can say why instead of only "exit code 1".
+    // the next line without a time stamp. Kept so a failed load can say why instead of only "exit code 1".
     private readonly List<string> _errors = [];
     private bool _errorContinues;
 
@@ -140,7 +150,7 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
                 _errors.Add(end >= 0 ? e.Data[(end + 2)..].Trim() : e.Data.Trim());
                 _errorContinues = true;
             }
-            else if (_errorContinues && !e.Data.StartsWith('['))
+            else if (_errorContinues && !(e.Data.Length > 1 && e.Data[0] == '[' && char.IsDigit(e.Data[1])))
             {
                 _errors.Add(e.Data.Trim());
             }
@@ -158,14 +168,46 @@ internal sealed class OvmsServer(Action<string> output) : IAsyncDisposable
         {
             string? reason = _errors.FirstOrDefault(line => line.Contains("Unsupported", StringComparison.OrdinalIgnoreCase)
                     || line.Contains("Failed to open", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("not found", StringComparison.OrdinalIgnoreCase))
+                    || line.Contains("not found", StringComparison.OrdinalIgnoreCase)
+                    || line.StartsWith('[')) // Such as "[GGUF] native GGUF builder does not support architecture 'x'".
                 ?? _errors.FirstOrDefault();
             if (reason is null) return " See the OVMS messages above.";
-            string hint = reason.Contains("Unsupported", StringComparison.OrdinalIgnoreCase)
+            string hint = reason.Contains("Unsupported", StringComparison.OrdinalIgnoreCase) || reason.Contains("does not support", StringComparison.OrdinalIgnoreCase)
                 ? " This OVMS version does not support this kind of model."
                 : " See the OVMS messages above.";
-            return $" Reason: {reason}.{hint}";
+            return $" Reason: {reason.TrimEnd('.')}.{hint}";
         }
+    }
+
+    // OVMS can report a GGUF model as available and then crash on the first message, because the device
+    // cannot run some of its weights. Ask for one token so that shows up here instead of in Chat.
+    private async Task CheckFirstReplyAsync(Process process, Uri address, string modelName, CancellationToken cancellationToken)
+    {
+        output("Checking that the GGUF model can reply...");
+        using HttpClient client = new() { Timeout = TimeSpan.FromMinutes(5) };
+        string problem;
+        try
+        {
+            using var response = await client.PostAsJsonAsync(new Uri(address, "/v3/chat/completions"), new
+            {
+                model = modelName,
+                max_tokens = 1,
+                messages = new[] { new { role = "user", content = "Hi" } },
+            }, cancellationToken);
+            if (response.IsSuccessStatusCode) return;
+            problem = $"HTTP {(int)response.StatusCode}: {(await response.Content.ReadAsStringAsync(cancellationToken)).Trim()}";
+        }
+        catch (HttpRequestException ex) { problem = ex.Message; }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested) { problem = "no reply within 5 minutes"; }
+
+        // A crash closes the connection slightly before the process ends; its last output lines hold the reason.
+        using var exitWait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        exitWait.CancelAfter(TimeSpan.FromSeconds(10));
+        try { await process.WaitForExitAsync(exitWait.Token); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+        throw new InvalidOperationException(process.HasExited
+            ? $"OVMS loaded this GGUF model but stopped when asked to reply (exit code {process.ExitCode}).{FailureReason()}"
+            : $"OVMS loaded this GGUF model but could not reply ({problem}).{FailureReason()}");
     }
 
     private async Task WaitUntilReadyAsync(Process process, Uri address, string modelName, CancellationToken cancellationToken)

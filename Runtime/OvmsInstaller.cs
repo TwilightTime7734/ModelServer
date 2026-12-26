@@ -5,9 +5,9 @@ namespace WorkStationC_;
 
 internal static class OvmsInstaller
 {
-    private const string Version = "2026.4.1";
-    private const string ArchiveUrl = "https://github.com/openvinotoolkit/model_server/releases/download/v2026.4.1/ovms_windows_2026.4.1_python_on.zip";
-    private const string ArchiveSha256 = "aa79a0ae3b858356ba550978e397a8e8876a9d2706ffe4041b1dfd3f32cb8ce4";
+    private const string Version = "2026.5.1";
+    private const string ArchiveUrl = "https://github.com/openvinotoolkit/model_server/releases/download/v2026.5.1/ovms_windows.zip";
+    private const string ArchiveSha256 = "c78aea96296e15919b18c57c53cfdfde2e521844a56471df140930f46e7a680a";
     private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly SemaphoreSlim InstallLock = new(1, 1);
 
@@ -17,8 +17,11 @@ internal static class OvmsInstaller
     internal static async Task EnsureAvailableAsync(string configuredExecutable, Action<string> output, CancellationToken cancellationToken)
     {
         if (!string.IsNullOrWhiteSpace(configuredExecutable)) return;
-        await InstallAsync(Http, new Uri(ArchiveUrl), ArchiveSha256, DefaultDirectory, output, cancellationToken);
+        await InstallReleaseAsync(DefaultDirectory, output, cancellationToken);
     }
+
+    internal static Task InstallReleaseAsync(string directory, Action<string> output, CancellationToken cancellationToken) =>
+        InstallAsync(Http, new Uri(ArchiveUrl), ArchiveSha256, directory, output, cancellationToken);
 
     internal static async Task InstallAsync(HttpClient client, Uri address, string expectedHash, string directory,
         Action<string> output, CancellationToken cancellationToken)
@@ -37,7 +40,7 @@ internal static class OvmsInstaller
             try
             {
                 string archivePath = Path.Combine(staging, "download.zip");
-                output($"Downloading OVMS {Version} from Intel (approximately 140 MB). Use Cancel to stop.");
+                output($"Downloading OVMS {Version} from Intel (approximately 150 MB). Use Cancel to stop.");
                 using HttpResponseMessage response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 response.EnsureSuccessStatusCode();
                 await using (Stream input = await response.Content.ReadAsStreamAsync(cancellationToken))

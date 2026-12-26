@@ -1,0 +1,18 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
+--extra-index-url https://storage.openvinotoolkit.org/simple/wheels/pre-release
+optimum-intel==2.2.0
+accelerate
+datasets
+diffusers
+einops
+nncf==3.4.0
+numpy
+openvino-tokenizers==2026.4.0.0
+openvino==2026.4.0
+pillow
+sentence_transformers==5.6.0
+sentencepiece
+torchvision
+requests
+kokoro==0.9.4

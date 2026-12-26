@@ -6,7 +6,8 @@ namespace WorkStationC_;
 
 internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Func<IEnumerable<Uri>> modelAddresses,
     ComboBox model, RichTextBox transcript, TextBox input, Label images, Label folder, Label speed, Button send,
-    CheckBox useTools, CheckBox runCommandsWithoutAsking, Func<Uri, int?> contextTokens, Action<string> output)
+    CheckBox useTools, CheckBox runCommandsWithoutAsking, CheckBox imageGeneration, Func<Uri, string, bool> isImageModel,
+    Func<string> imageRoot, Func<Uri, int?> contextTokens, Action<string> output)
 {
     private sealed record ChatModelChoice(string Name, ChatEndpoint Endpoint, bool IsDuplicate)
     {
@@ -36,6 +37,12 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Fu
         new CommandTool(_files, question => AskPermission(transcript, question), () => runCommandsWithoutAsking.Checked));
 
     public bool IsReplying { get; private set; }
+
+    public void UpdateModelMode()
+    {
+        if (model.SelectedItem is ChatModelChoice choice)
+            imageGeneration.Checked = isImageModel(choice.Endpoint.Address, choice.Name);
+    }
 
     public void UpdateWebTools(WebTools web)
     {
@@ -147,6 +154,8 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Fu
         if (text.Length == 0) return;
         if (model.Items.Count == 0 || _modelAddress != address()) await RefreshAsync(cancellationToken);
         if (model.SelectedItem is not ChatModelChoice choice) throw new InvalidOperationException("Choose a model on the Chat tab first.");
+        if (imageGeneration.Checked && _images.Count > 0)
+            throw new InvalidOperationException("Image generation mode does not support attached images. Remove the attachments or start a new chat.");
         string endpointKey = EndpointKey(choice.Endpoint);
         if (_conversationEndpoint != endpointKey || _conversationModel != choice.Name)
         {
@@ -165,13 +174,30 @@ internal sealed class ChatTab(OvmsChat chat, WebTools web, Func<Uri> address, Fu
         UpdateSpeed(null);
         try
         {
-            chat.TokenBudget = TokenBudget(choice.Endpoint.Address);
-            await chat.SendAsync(choice.Endpoint, choice.Name, text, attached, useTools.Checked ? Tools : null,
-                AppendReply, AppendToolNote, AppendToolResult, UpdateSpeed, cancellationToken);
-            if (chat.LastDroppedExchanges > 0)
-                output($"Removed the {chat.LastDroppedExchanges} oldest exchange(s) to keep the conversation within the model's working memory.");
-            int tokens = chat.ConversationCharacters / 4;
-            output($"Conversation size: about {tokens:N0} of {chat.TokenBudget:N0} tokens allowed; older exchanges are removed past that.");
+            if (imageGeneration.Checked)
+            {
+                byte[] bytes = await OvmsChat.GenerateImageAsync(choice.Endpoint, choice.Name, text, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                using var stream = new MemoryStream(bytes);
+                using var generated = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
+                string directory = Path.Combine(imageRoot(), "Generated Images");
+                Directory.CreateDirectory(directory);
+                string path = Path.Combine(directory, $"image-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.png");
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    generated.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                Append($"Image saved: {path}", Color.LightGreen);
+                output($"Generated image saved to {path}");
+            }
+            else
+            {
+                chat.TokenBudget = TokenBudget(choice.Endpoint.Address);
+                await chat.SendAsync(choice.Endpoint, choice.Name, text, attached, useTools.Checked ? Tools : null,
+                    AppendReply, AppendToolNote, AppendToolResult, UpdateSpeed, cancellationToken);
+                if (chat.LastDroppedExchanges > 0)
+                    output($"Removed the {chat.LastDroppedExchanges} oldest exchange(s) to keep the conversation within the model's working memory.");
+                int tokens = chat.ConversationCharacters / 4;
+                output($"Conversation size: about {tokens:N0} of {chat.TokenBudget:N0} tokens allowed; older exchanges are removed past that.");
+            }
         }
         catch (OperationCanceledException)
         {
