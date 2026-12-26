@@ -1198,7 +1198,12 @@ internal static class Checks
                 "Setting tab selects a web search key file and has a separate template button");
             Check(form.Controls.Find("lstHfRepos", true).Length == 0 && form.Controls.Find("btnUseSampleModel", true).Length == 0,
                 "The obsolete catalog and sample controls are gone");
-            Check(Control<TextBox>("txtLocalServerUrl").Text == "http://localhost:8000/v3", "The displayed API address uses OVMS routes on loopback");
+            var workstation = (WorkstationTab)typeof(Form1).GetField("_workstation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            workstation.SelectSlot(0);
+            // A port the app does not use by default, so a server that is already running cannot affect these checks.
+            Control<TextBox>("address8000").Text = "http://0.0.0.0:8260";
+            Check(ChatEndpoint.OpenVino(workstation.Address).ModelsUri.AbsoluteUri == "http://127.0.0.1:8260/v3/models",
+                "Chat uses OVMS routes on loopback for a server listening on all interfaces");
             Check(!Control<Button>("btnCancelActivity").Enabled, "Cancel starts disabled");
             var sourcePicker = Control<ComboBox>("cboOvmsSourceModel");
             int qwen3VlIndex = sourcePicker.FindStringExact("Qwen/Qwen3-VL-8B-Instruct");
@@ -1213,11 +1218,20 @@ internal static class Checks
             target.Items.Clear();
             target.Items.Add("CPU");
             target.SelectedIndex = 0;
-            Control<TextBox>("txtInferModel").Text = sourceXml;
-            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(Control<Button>("btnLoadModel"), [EventArgs.Empty]);
-            await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
-            var session = (ModelSession)typeof(Form1).GetField("_model", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
-            Check(session.Loaded?.Source.Kind == ModelFileKind.OpenVinoIr, "The Load Model button validates and owns a real Core model");
+            async Task LoadFirstRowAsync(string path)
+            {
+                Control<TextBox>("model8000").Text = path;
+                typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(Control<Button>("load8000"), [EventArgs.Empty]);
+                await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            }
+            await LoadFirstRowAsync(sourceXml);
+            Check(Control<RichTextBox>("txtOutput").Text.Contains("OVMS cannot serve this kind of model") && Control<Label>("status8000").Text == "Stopped",
+                "Load explains that OVMS cannot serve a Core-only model");
+
+            // The form serves models with OVMS; the in-app model session is checked on its own.
+            await using ModelSession session = new();
+            await session.LoadAsync(sourceXml, "CPU", CancellationToken.None);
+            Check(session.Loaded?.Source.Kind == ModelFileKind.OpenVinoIr, "The model session validates and owns a real Core model");
             Check(session.Snapshot().Models.Count == 1, "The server exposes only the loaded model");
             Check((await session.GenerateAsync(new() { Model = "unknown", Prompt = "hello" }, CancellationToken.None)).StatusCode == 404,
                 "The server does not switch to an unknown model");
@@ -1227,10 +1241,14 @@ internal static class Checks
             Directory.CreateDirectory(brokenFolder);
             string broken = Path.Combine(brokenFolder, "broken.xml");
             File.WriteAllText(broken, "<invalid>");
-            Control<TextBox>("txtInferModel").Text = broken;
-            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(Control<Button>("btnLoadModel"), [EventArgs.Empty]);
-            await (Task)typeof(Form1).GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
-            Check(session.Loaded is null && Control<TextBox>("txtModelCapabilities").Text == "No model loaded.", "A failed load clears the model and its UI status");
+            bool rejected = false;
+            try { await session.LoadAsync(broken, "CPU", CancellationToken.None); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { rejected = true; }
+            Check(rejected && session.Loaded is null, "A failed load clears the model session");
+            await LoadFirstRowAsync(Path.Combine(brokenFolder, "missing"));
+            Check(Control<RichTextBox>("txtOutput").Text.Contains("The model folder does not exist") && Control<Label>("status8000").Text == "Stopped"
+                && Control<TextBox>("txtModelCapabilities").Text == "No model loaded by this app on the selected port.",
+                "A failed load is reported and leaves the row stopped");
             Check(tabs.Enabled && !Control<Button>("btnCancelActivity").Enabled, "A failed operation restores the controls");
             if (_render)
             {
@@ -1252,12 +1270,14 @@ internal static class Checks
                 }
             }
             await session.LoadAsync(sourceXml, "CPU", CancellationToken.None);
+            await session.DisposeAsync();
+            Check(session.Loaded is null, "Disposing the model session releases its model");
             form.Close();
             for (int attempt = 0; attempt < 100 && !form.IsDisposed; attempt++)
             {
                 await Task.Delay(10);
             }
-            Check(form.IsDisposed && session.Loaded is null, "Closing the form releases the model session");
+            Check(form.IsDisposed, "Closing the form finishes its shutdown");
         }
         finally
         {
